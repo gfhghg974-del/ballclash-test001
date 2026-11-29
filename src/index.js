@@ -1,0 +1,213 @@
+/*
+ * Ball Clash game server for Cloudflare Workers + Durable Objects.
+ * It speaks the same protocol as server.js, so the game needs no special code for rooms.
+ *
+ *   /ping             health check (also checks the Durable Objects still work today)
+ *   /ws?r=<peer id>   one Durable Object per room: the host and everyone who joins it
+ *   /api/rooms        the public room list
+ *   /chat             global chat
+ *   /api/signup|login|load|save   optional accounts (only used if the game is told to)
+ */
+import { DurableObject } from "cloudflare:workers";
+
+const CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Headers": "content-type, authorization",
+  "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+};
+const json = (obj, status = 200) => new Response(JSON.stringify(obj), { status, headers: { "content-type": "application/json", ...CORS } });
+const down = () => json({ error: "The game server is currently down. Try again later." }, 503);
+const PEER_RE = /^[\w-]{3,40}$/;
+const stub = (ns, name) => ns.get(ns.idFromName(name));
+
+export default {
+  async fetch(req, env) {
+    const url = new URL(req.url), p = url.pathname;
+    if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+    try {
+      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 3, cf: 1, lobby: ok }); }
+      if (p === "/ws") {
+        const r = url.searchParams.get("r") || "";
+        if (!PEER_RE.test(r) || req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
+        return await stub(env.ROOM, r).fetch(req);
+      }
+      if (p === "/chat") {
+        if (req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
+        return await stub(env.CHAT, "global").fetch(req);
+      }
+      if (p === "/api/rooms") return json({ rooms: await stub(env.LOBBY, "lobby").list() });
+      if (p.startsWith("/api/")) {
+        let body = {};
+        if (req.method === "POST") { const t = await req.text(); if (t.length > 300000) return json({ error: "Too big" }, 413); try { body = JSON.parse(t || "{}"); } catch (e) { return json({ error: "Bad request" }, 400); } }
+        const r = await stub(env.ACC, "accounts").api(p, body, req.headers.get("authorization") || "", req.headers.get("cf-connecting-ip") || "?");
+        return json(r.body, r.status);
+      }
+      if (p === "/" || p === "") return new Response("Ball Clash server is running.", { headers: { "content-type": "text/plain", ...CORS } });
+      return new Response("Not found", { status: 404, headers: CORS });
+    } catch (e) {
+      // Most often: today's free limit is used up. The game falls back to its backup servers.
+      return down();
+    }
+  },
+};
+
+/* ---------------- one room: a host and the players connected to it ---------------- */
+export class Room extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+  async fetch(req) {
+    const pair = new WebSocketPair();
+    this.ctx.acceptWebSocket(pair[1]);
+    pair[1].serializeAttachment({ id: "", host: false, c: [], pub: null });
+    return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+  att(ws) { return ws.deserializeAttachment() || { id: "", host: false, c: [], pub: null }; }
+  host() { for (const ws of this.ctx.getWebSockets()) { const a = this.att(ws); if (a.host) return [ws, a]; } return [null, null]; }
+  byId(id) { for (const ws of this.ctx.getWebSockets()) if (this.att(ws).id === id) return ws; return null; }
+  byCid(cid, notWs) { for (const ws of this.ctx.getWebSockets()) { if (ws === notWs) continue; if (this.att(ws).c.includes(cid)) return ws; } return null; }
+  out(ws, o) { try { ws && ws.send(typeof o === "string" ? o : JSON.stringify(o)); } catch (e) {} }
+  async webSocketMessage(ws, raw) {
+    if (typeof raw !== "string" || raw.length > 250000) return;
+    let m; try { m = JSON.parse(raw); } catch (e) { return; }
+    const a = this.att(ws);
+    switch (m.k) {
+      case "reg": {
+        if (a.id) return;
+        let id = typeof m.id === "string" && PEER_RE.test(m.id) ? m.id : "";
+        if (id) { // a host claiming this room
+          const [h] = this.host();
+          if (h && h !== ws) return this.out(ws, { k: "err", type: "unavailable-id" });
+          a.host = true;
+        } else id = "c" + crypto.randomUUID().replace(/-/g, "").slice(0, 10);
+        a.id = id; ws.serializeAttachment(a);
+        return this.out(ws, { k: "open", id, cf: 1 });
+      }
+      case "pub": {
+        if (!a.host) return;
+        const i = m.info;
+        a.pub = i && typeof i === "object" ? { n: String(i.n || "").slice(0, 16), p: +i.p | 0, mx: +i.mx | 0, map: String(i.map || "").slice(0, 16), ph: String(i.ph || "").slice(0, 8), sl: i.sl ? 1 : 0, nc: String(i.nc || "").slice(0, 12) } : null;
+        ws.serializeAttachment(a);
+        const key = JSON.stringify(a.pub), now = Date.now();
+        if (key !== this.lastPub || now - (this.lastPubT || 0) > 20000) {
+          this.lastPub = key; this.lastPubT = now;
+          try { await stub(this.env.LOBBY, "lobby").set(a.id, a.pub); } catch (e) {}
+        }
+        return;
+      }
+      case "conn": {
+        if (!a.id || typeof m.cid !== "string" || m.cid.length > 40) return;
+        const [h, ha] = this.host();
+        if (!h || ha.id !== m.to) return this.out(ws, { k: "err", type: "peer-unavailable", cid: m.cid });
+        if (!a.c.includes(m.cid)) { a.c.push(m.cid); if (a.c.length > 8) a.c.shift(); ws.serializeAttachment(a); }
+        if (!ha.c.includes(m.cid)) { ha.c.push(m.cid); h.serializeAttachment(ha); }
+        this.out(h, { k: "conn", from: a.id, cid: m.cid });
+        return this.out(ws, { k: "ack", cid: m.cid });
+      }
+      case "data": case "close": {
+        if (!a.c.includes(m.cid)) return;
+        const other = this.byCid(m.cid, ws);
+        if (m.k === "close") { this.drop(ws, a, m.cid); if (other) { this.drop(other, this.att(other), m.cid); this.out(other, { k: "close", cid: m.cid }); } return; }
+        return this.out(other, raw); // same shape: {k:'data',cid,d}
+      }
+    }
+  }
+  drop(ws, a, cid) { const i = a.c.indexOf(cid); if (i >= 0) { a.c.splice(i, 1); try { ws.serializeAttachment(a); } catch (e) {} } }
+  async gone(ws) {
+    const a = this.att(ws);
+    for (const cid of a.c) { const o = this.byCid(cid, ws); if (o) { this.drop(o, this.att(o), cid); this.out(o, { k: "close", cid }); } }
+    if (a.host) {
+      try { await stub(this.env.LOBBY, "lobby").set(a.id, null); } catch (e) {}
+      this.lastPub = null;
+    }
+  }
+  async webSocketClose(ws, code) { await this.gone(ws); try { ws.close(code === 1005 ? 1000 : code, "bye"); } catch (e) {} }
+  async webSocketError(ws) { await this.gone(ws); }
+}
+
+/* ---------------- the public room list ---------------- */
+export class Lobby extends DurableObject {
+  constructor(ctx, env) { super(ctx, env); this.rooms = new Map(); }
+  async ping() { return true; }
+  async set(id, pub) {
+    if (!pub) this.rooms.delete(id); else this.rooms.set(id, { pub, t: Date.now() });
+  }
+  async list() {
+    const now = Date.now(), out = [];
+    for (const [id, r] of this.rooms) {
+      if (now - r.t > 45000) { this.rooms.delete(id); continue; }
+      out.push(Object.assign({ code: id.replace(/^ballclash-v1-/, "") }, r.pub));
+    }
+    return out;
+  }
+}
+
+/* ---------------- global chat: everything sent is passed on to everyone else ---------------- */
+export class Chat extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+  async fetch(req) {
+    const pair = new WebSocketPair();
+    this.ctx.acceptWebSocket(pair[1]);
+    pair[1].serializeAttachment({ t: 0, n: 0 });
+    return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+  async webSocketMessage(ws, raw) {
+    if (typeof raw !== "string" || raw.length > 4000) return;
+    // a little flood protection: at most 8 messages per 4 seconds from one player
+    const a = ws.deserializeAttachment() || { t: 0, n: 0 }, now = Date.now();
+    if (now - a.t > 4000) { a.t = now; a.n = 0; }
+    if (++a.n > 8) { ws.serializeAttachment(a); return; }
+    ws.serializeAttachment(a);
+    for (const o of this.ctx.getWebSockets()) if (o !== ws) { try { o.send(raw); } catch (e) {} }
+  }
+  async webSocketClose(ws, code) { try { ws.close(code === 1005 ? 1000 : code, "bye"); } catch (e) {} }
+}
+
+/* ---------------- optional accounts (same API as server.js) ---------------- */
+const enc = new TextEncoder();
+const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, "0")).join("");
+async function hashPw(pw, salt) {
+  const k = await crypto.subtle.importKey("raw", enc.encode(pw), "PBKDF2", false, ["deriveBits"]);
+  return hex(await crypto.subtle.deriveBits({ name: "PBKDF2", salt: enc.encode(salt), iterations: 20000, hash: "SHA-256" }, k, 256));
+}
+const validName = u => typeof u === "string" && /^[A-Za-z0-9_]{3,16}$/.test(u);
+const validPw = p => typeof p === "string" && p.length >= 4 && p.length <= 100;
+export class Accounts extends DurableObject {
+  constructor(ctx, env) { super(ctx, env); this.hits = new Map(); }
+  limited(ip) { const now = Date.now(), h = (this.hits.get(ip) || []).filter(t => now - t < 60000); h.push(now); this.hits.set(ip, h); return h.length > 20; }
+  async api(p, b, auth, ip) {
+    const S = this.ctx.storage, R = (status, body) => ({ status, body });
+    if (p === "/api/signup" || p === "/api/login") {
+      if (this.limited(ip)) return R(429, { error: "Too many tries. Wait a minute." });
+      if (!validName(b.u)) return R(400, { error: "Username: 3 to 16 letters, numbers or _" });
+      if (!validPw(b.p)) return R(400, { error: "Password needs at least 4 characters" });
+      const ln = b.u.toLowerCase();
+      let u = await S.get("u:" + ln);
+      if (p === "/api/signup") {
+        if (u) return R(409, { error: "That username is taken" });
+        const salt = hex(crypto.getRandomValues(new Uint8Array(12)));
+        u = { name: b.u, salt, hash: await hashPw(b.p, salt), save: b.save && typeof b.save === "object" ? b.save : null, cfg: b.cfg && typeof b.cfg === "object" ? b.cfg : null, created: Date.now(), tok: [] };
+      } else if (!u || u.hash !== await hashPw(b.p, u.salt)) return R(401, { error: "Wrong username or password" });
+      const t = hex(crypto.getRandomValues(new Uint8Array(24)));
+      u.tok = (u.tok || []).concat(t).slice(-8);
+      await S.put({ ["u:" + ln]: u, ["t:" + t]: ln });
+      return R(200, { token: t, name: u.name, save: u.save, cfg: u.cfg });
+    }
+    const m = /^Bearer (\w{20,80})$/.exec(auth || "");
+    const ln = m && await S.get("t:" + m[1]);
+    const u = ln && await S.get("u:" + ln);
+    if (!u || !(u.tok || []).includes(m[1])) return R(401, { error: "Please sign in again" });
+    if (p === "/api/load") return R(200, { name: u.name, save: u.save, cfg: u.cfg });
+    if (p === "/api/save") {
+      if (b.save && typeof b.save === "object") u.save = b.save;
+      if (b.cfg && typeof b.cfg === "object") u.cfg = b.cfg;
+      await S.put("u:" + ln, u);
+      return R(200, { ok: true });
+    }
+    return R(404, { error: "Not found" });
+  }
+}
