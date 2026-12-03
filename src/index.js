@@ -7,6 +7,8 @@
  *   /api/rooms        the public room list
  *   /chat             global chat
  *   /api/signup|login|load|save   optional accounts (only used if the game is told to)
+ *   /api/search       find players by in-game or account name (public profile: icon, title, description)
+ *   /api/pub          publish the profile of a game account (accounts kept on the player's device)
  */
 import { DurableObject } from "cloudflare:workers";
 
@@ -176,11 +178,80 @@ async function hashPw(pw, salt) {
 }
 const validName = u => typeof u === "string" && /^[A-Za-z0-9_]{3,16}$/.test(u);
 const validPw = p => typeof p === "string" && p.length >= 4 && p.length <= 100;
+/* the public part of an account: what other players see when they search */
+const TITLES = ["owner", "high", "noob", "met", "kill"];
+function pubProf(u) {
+  const pr = (u.save && typeof u.save.prof === "object" && u.save.prof) || {};
+  const c = u.cfg && typeof u.cfg === "object" ? u.cfg : {};
+  const cfg = { color: /^#[0-9a-fA-F]{6}$/.test(c.color) ? c.color : "#9aa0b5" };
+  for (const k of ["face", "hat", "ext", "pat", "nb"]) cfg[k] = Math.max(0, Math.min(200, c[k] | 0));
+  const ig = String(c.name || "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 16);
+  return { name: u.name, ig, t: TITLES.includes(pr.t) ? pr.t : "noob", d: String(pr.d || "").slice(0, 150), cfg };
+}
+/* keys for one account's public profile: p:<account> and n:<in-game name>:<account> (so both names can be searched) */
+function profKeys(ln, u) {
+  const pp = pubProf(u), o = { ["p:" + ln]: pp };
+  if (pp.ig) o["n:" + pp.ig.toLowerCase() + ":" + ln] = ln;
+  return o;
+}
 export class Accounts extends DurableObject {
   constructor(ctx, env) { super(ctx, env); this.hits = new Map(); }
-  limited(ip) { const now = Date.now(), h = (this.hits.get(ip) || []).filter(t => now - t < 60000); h.push(now); this.hits.set(ip, h); return h.length > 20; }
+  limited(ip, max) { const now = Date.now(), h = (this.hits.get(ip) || []).filter(t => now - t < 60000); h.push(now); this.hits.set(ip, h); return h.length > (max || 20); }
+  /* one time: index every account that existed before search did */
+  async buildIndex() {
+    const S = this.ctx.storage;
+    if (this.idx || await S.get("idx2")) { this.idx = 1; return; }
+    let start;
+    for (;;) {
+      const page = await S.list({ prefix: "u:", limit: 256, ...(start ? { startAfter: start } : {}) });
+      if (!page.size) break;
+      const put = {};
+      for (const [k, u] of page) { start = k; if (u && u.name) { Object.assign(put, profKeys(k.slice(2), u)); u.ig = (pubProf(u).ig || "").toLowerCase(); } }
+      if (Object.keys(put).length) await S.put(put);
+      if (page.size < 256) break;
+    }
+    await S.put("idx2", 1); this.idx = 1;
+  }
+  /* the in-game name changed: drop the old search entry */
+  async reindex(ln, u) {
+    const ig = (pubProf(u).ig || "").toLowerCase();
+    if (u.ig !== undefined && u.ig !== ig && u.ig) await this.ctx.storage.delete("n:" + u.ig + ":" + ln);
+    u.ig = ig;
+  }
   async api(p, b, auth, ip) {
     const S = this.ctx.storage, R = (status, body) => ({ status, body });
+    if (p === "/api/pub") {
+      // accounts that live on players' devices publish their public profile here. The first device to
+      // publish a name claims it with a secret made from that account's password (the same on every device).
+      if (this.limited("p" + ip, 40)) return R(429, { error: "Too many updates. Wait a minute." });
+      if (!validName(b.u)) return R(400, { error: "Bad name" });
+      if (typeof b.k !== "string" || b.k.length < 20 || b.k.length > 128) return R(400, { error: "Bad key" });
+      const ln = b.u.toLowerCase();
+      if (await S.get("u:" + ln)) return R(409, { error: "That name belongs to an online account" });
+      const kh = hex(await crypto.subtle.digest("SHA-256", enc.encode("bcpub|" + b.k)));
+      const old = await S.get("k:" + ln);
+      if (old && old !== kh) return R(403, { error: "That profile belongs to someone else" });
+      const u = { name: b.u, save: { prof: { t: b.t, d: typeof b.d === "string" ? b.d : "" } }, cfg: Object.assign({}, b.cfg && typeof b.cfg === "object" ? b.cfg : {}, { name: typeof b.ig === "string" ? b.ig : "" }) };
+      const prev = await S.get("p:" + ln), pp = pubProf(u);
+      if (prev && prev.ig && prev.ig.toLowerCase() !== pp.ig.toLowerCase()) await S.delete("n:" + prev.ig.toLowerCase() + ":" + ln);
+      await S.put({ ...profKeys(ln, u), ["k:" + ln]: kh });
+      return R(200, { ok: true });
+    }
+    if (p === "/api/search") {
+      if (this.limited("s" + ip, 120)) return R(429, { error: "Too many searches. Wait a minute." });
+      const q = String(b.q || "").replace(/[\u0000-\u001f]/g, "").trim().toLowerCase().slice(0, 16);
+      if (!q) return R(400, { error: "Type a name" });
+      await this.buildIndex();
+      const out = new Map();
+      if (/^[a-z0-9_]+$/.test(q)) for (const [k, v] of await S.list({ prefix: "p:" + q, limit: 15 })) if (v && v.name) out.set(k.slice(2), v);
+      if (out.size < 15) {
+        const need = [];
+        for (const [, ln] of await S.list({ prefix: "n:" + q, limit: 30 })) if (!out.has(ln) && !need.includes(ln)) need.push(ln);
+        const got = need.length ? await S.get(need.slice(0, 15 - out.size).map(ln => "p:" + ln)) : new Map();
+        for (const [k, v] of got) if (v && v.name) out.set(k.slice(2), v);
+      }
+      return R(200, { players: [...out.values()].slice(0, 15) });
+    }
     if (p === "/api/signup" || p === "/api/login") {
       if (this.limited(ip)) return R(429, { error: "Too many tries. Wait a minute." });
       if (!validName(b.u)) return R(400, { error: "Username: 3 to 16 letters, numbers or _" });
@@ -194,7 +265,8 @@ export class Accounts extends DurableObject {
       } else if (!u || u.hash !== await hashPw(b.p, u.salt)) return R(401, { error: "Wrong username or password" });
       const t = hex(crypto.getRandomValues(new Uint8Array(24)));
       u.tok = (u.tok || []).concat(t).slice(-8);
-      await S.put({ ["u:" + ln]: u, ["t:" + t]: ln });
+      await this.reindex(ln, u);
+      await S.put({ ["u:" + ln]: u, ["t:" + t]: ln, ...profKeys(ln, u) });
       return R(200, { token: t, name: u.name, save: u.save, cfg: u.cfg });
     }
     const m = /^Bearer (\w{20,80})$/.exec(auth || "");
@@ -205,7 +277,8 @@ export class Accounts extends DurableObject {
     if (p === "/api/save") {
       if (b.save && typeof b.save === "object") u.save = b.save;
       if (b.cfg && typeof b.cfg === "object") u.cfg = b.cfg;
-      await S.put("u:" + ln, u);
+      await this.reindex(ln, u);
+      await S.put({ ["u:" + ln]: u, ...profKeys(ln, u) });
       return R(200, { ok: true });
     }
     return R(404, { error: "Not found" });
