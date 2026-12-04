@@ -179,7 +179,7 @@ async function hashPw(pw, salt) {
 const validName = u => typeof u === "string" && /^[A-Za-z0-9_]{3,16}$/.test(u);
 const validPw = p => typeof p === "string" && p.length >= 4 && p.length <= 100;
 /* the public part of an account: what other players see when they search */
-const TITLES = ["owner", "high", "noob", "met", "kill", "pro", "inv", "legend"];
+const TITLES = ["owner", "high", "noob", "met", "kill", "pro", "inv", "legend", "bug"];
 function pubProf(u) {
   const pr = (u.save && typeof u.save.prof === "object" && u.save.prof) || {};
   const c = u.cfg && typeof u.cfg === "object" ? u.cfg : {};
