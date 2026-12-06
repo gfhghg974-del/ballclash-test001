@@ -9,6 +9,8 @@
  *   /api/signup|login|load|save   optional accounts (only used if the game is told to)
  *   /api/search       find players by in-game or account name (public profile: icon, title, description)
  *   /api/pub          publish the profile of a game account (accounts kept on the player's device)
+ *   /api/ann          admins send an announcement to every player (checked against the admin password)
+ *   /api/anns         recent announcements, for players who are not connected to global chat
  */
 import { DurableObject } from "cloudflare:workers";
 
@@ -27,7 +29,7 @@ export default {
     const url = new URL(req.url), p = url.pathname;
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     try {
-      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 3, cf: 1, lobby: ok }); }
+      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 4, cf: 1, ann: 1, lobby: ok }); }
       if (p === "/ws") {
         const r = url.searchParams.get("r") || "";
         if (!PEER_RE.test(r) || req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
@@ -42,6 +44,8 @@ export default {
         let body = {};
         if (req.method === "POST") { const t = await req.text(); if (t.length > 300000) return json({ error: "Too big" }, 413); try { body = JSON.parse(t || "{}"); } catch (e) { return json({ error: "Bad request" }, 400); } }
         const r = await stub(env.ACC, "accounts").api(p, body, req.headers.get("authorization") || "", req.headers.get("cf-connecting-ip") || "?");
+        // a new announcement goes straight to everyone connected to global chat
+        if (p === "/api/ann" && r.status === 200 && r.body && r.body.a) { try { await stub(env.CHAT, "global").bcast(JSON.stringify(Object.assign({ t: "ann" }, r.body.a))); } catch (e) {} }
         return json(r.body, r.status);
       }
       if (p === "/" || p === "") return new Response("Ball Clash server is running.", { headers: { "content-type": "text/plain", ...CORS } });
@@ -164,9 +168,13 @@ export class Chat extends DurableObject {
     if (now - a.t > 4000) { a.t = now; a.n = 0; }
     if (++a.n > 8) { ws.serializeAttachment(a); return; }
     ws.serializeAttachment(a);
+    // only the server may send announcements: players can not fake one
+    if (/"t"\s*:\s*"ann"/.test(raw)) return;
     for (const o of this.ctx.getWebSockets()) if (o !== ws) { try { o.send(raw); } catch (e) {} }
   }
   async webSocketClose(ws, code) { try { ws.close(code === 1005 ? 1000 : code, "bye"); } catch (e) {} }
+  /* an announcement from an admin, sent to every connected player */
+  bcast(raw) { for (const o of this.ctx.getWebSockets()) { try { o.send(raw); } catch (e) {} } return true; }
 }
 
 /* ---------------- optional accounts (same API as server.js) ---------------- */
@@ -179,6 +187,7 @@ async function hashPw(pw, salt) {
 const validName = u => typeof u === "string" && /^[A-Za-z0-9_]{3,16}$/.test(u);
 const validPw = p => typeof p === "string" && p.length >= 4 && p.length <= 100;
 /* the public part of an account: what other players see when they search */
+const ADMIN_HASH = "a5f587e017dadec323304e169cc907528419da5612ced3bd5ba7d88cf256626d";
 const TITLES = ["owner", "high", "noob", "met", "kill", "pro", "inv", "legend", "bug"];
 function pubProf(u) {
   const pr = (u.save && typeof u.save.prof === "object" && u.save.prof) || {};
@@ -236,6 +245,25 @@ export class Accounts extends DurableObject {
       if (prev && prev.ig && prev.ig.toLowerCase() !== pp.ig.toLowerCase()) await S.delete("n:" + prev.ig.toLowerCase() + ":" + ln);
       await S.put({ ...profKeys(ln, u), ["k:" + ln]: kh });
       return R(200, { ok: true });
+    }
+    if (p === "/api/ann") {
+      // admins only: the password is checked the same way the game checks it
+      if (this.limited("a" + ip, 10)) return R(429, { error: "Too many announcements. Wait a minute." });
+      if (typeof b.pw !== "string" || b.pw.length > 200) return R(403, { error: "Admins only" });
+      const h = hex(await crypto.subtle.digest("SHA-256", enc.encode("ballclash|" + b.pw)));
+      if (h !== ADMIN_HASH) return R(403, { error: "Admins only" });
+      const m = String(b.m || "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 120);
+      const n = String(b.n || "Admin").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 16) || "Admin";
+      if (!m) return R(400, { error: "Type a message" });
+      const a = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 7), ts: Date.now(), n, m };
+      const list = ((await S.get("ann")) || []).filter(x => Date.now() - x.ts < 600000).concat(a).slice(-10);
+      await S.put("ann", list);
+      return R(200, { ok: true, a });
+    }
+    if (p === "/api/anns") {
+      if (this.limited("q" + ip, 30)) return R(429, { error: "Slow down" });
+      const since = +b.since || 0, now = Date.now();
+      return R(200, { list: ((await S.get("ann")) || []).filter(x => x.ts > since && now - x.ts < 180000) });
     }
     if (p === "/api/search") {
       if (this.limited("s" + ip, 120)) return R(429, { error: "Too many searches. Wait a minute." });
