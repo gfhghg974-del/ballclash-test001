@@ -11,6 +11,9 @@
  *   /api/pub          publish the profile of a game account (accounts kept on the player's device)
  *   /api/ann          admins send an announcement to every player (checked against the admin password)
  *   /api/anns         recent announcements, for players who are not connected to global chat
+ *   /api/fr/*, /api/dm/*   friends: requests, list, private messages (pushed live over /fchat)
+ *   /fchat            a player's own live line for friend messages (no public chat on it)
+ *   /api/pk/*         Parkour: publish, list, play and like levels made in the level editor
  */
 import { DurableObject } from "cloudflare:workers";
 
@@ -29,7 +32,7 @@ export default {
     const url = new URL(req.url), p = url.pathname;
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     try {
-      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 4, cf: 1, ann: 1, lobby: ok }); }
+      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 5, cf: 1, ann: 1, fr: 1, pk: 1, lobby: ok }); }
       if (p === "/ws") {
         const r = url.searchParams.get("r") || "";
         if (!PEER_RE.test(r) || req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
@@ -39,11 +42,23 @@ export default {
         if (req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
         return await stub(env.CHAT, "global").fetch(req);
       }
+      if (p === "/fchat") {
+        if (req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
+        return await stub(env.CHAT, "friends").fetch(req);
+      }
       if (p === "/api/rooms") return json({ rooms: await stub(env.LOBBY, "lobby").list() });
       if (p.startsWith("/api/")) {
         let body = {};
         if (req.method === "POST") { const t = await req.text(); if (t.length > 300000) return json({ error: "Too big" }, 413); try { body = JSON.parse(t || "{}"); } catch (e) { return json({ error: "Bad request" }, 400); } }
         const r = await stub(env.ACC, "accounts").api(p, body, req.headers.get("authorization") || "", req.headers.get("cf-connecting-ip") || "?");
+        // friends: who is online, and live delivery of messages / requests
+        if (r.status === 200 && r.body) {
+          const FC = () => stub(env.CHAT, "friends");
+          try {
+            if (p === "/api/fr/get" && r.body.fr) { const on = await FC().online(r.body.fr.map(f => f.ln)); for (const f of r.body.fr) f.on = on.includes(f.ln) ? 1 : 0; }
+            if (r.body.push) { for (const [ln, msg] of r.body.push) await FC().push(ln, JSON.stringify(msg)); delete r.body.push; }
+          } catch (e) {}
+        }
         // a new announcement goes straight to everyone connected to global chat
         if (p === "/api/ann" && r.status === 200 && r.body && r.body.a) { try { await stub(env.CHAT, "global").bcast(JSON.stringify(Object.assign({ t: "ann" }, r.body.a))); } catch (e) {} }
         return json(r.body, r.status);
@@ -158,11 +173,23 @@ export class Chat extends DurableObject {
   async fetch(req) {
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1]);
-    pair[1].serializeAttachment({ t: 0, n: 0 });
+    const fr = new URL(req.url).pathname === "/fchat" ? 1 : 0;
+    pair[1].serializeAttachment({ t: 0, n: 0, fr, ln: "" });
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
   async webSocketMessage(ws, raw) {
     if (typeof raw !== "string" || raw.length > 4000) return;
+    const at = ws.deserializeAttachment() || {};
+    if (at.fr) {
+      // the friends line only accepts "this is me" (checked by the accounts store); nothing is passed on
+      let m; try { m = JSON.parse(raw); } catch (e) { return; }
+      if (m && m.t === "hi") {
+        let ln = ""; try { ln = await stub(this.env.ACC, "accounts").who(m); } catch (e) {}
+        at.ln = ln || ""; ws.serializeAttachment(at);
+        try { ws.send(JSON.stringify({ t: "hi", ok: ln ? 1 : 0 })); } catch (e) {}
+      }
+      return;
+    }
     // a little flood protection: at most 8 messages per 4 seconds from one player
     const a = ws.deserializeAttachment() || { t: 0, n: 0 }, now = Date.now();
     if (now - a.t > 4000) { a.t = now; a.n = 0; }
@@ -175,6 +202,9 @@ export class Chat extends DurableObject {
   async webSocketClose(ws, code) { try { ws.close(code === 1005 ? 1000 : code, "bye"); } catch (e) {} }
   /* an announcement from an admin, sent to every connected player */
   bcast(raw) { for (const o of this.ctx.getWebSockets()) { try { o.send(raw); } catch (e) {} } return true; }
+  /* friends line: send to one account's open games, and say who is online */
+  push(ln, raw) { let n = 0; for (const o of this.ctx.getWebSockets()) { const a = o.deserializeAttachment() || {}; if (a.ln === ln) { try { o.send(raw); n++; } catch (e) {} } } return n; }
+  online(list) { const set = new Set(); for (const o of this.ctx.getWebSockets()) { const a = o.deserializeAttachment() || {}; if (a.ln) set.add(a.ln); } return (list || []).filter(x => set.has(x)); }
 }
 
 /* ---------------- optional accounts (same API as server.js) ---------------- */
@@ -227,8 +257,138 @@ export class Accounts extends DurableObject {
     if (u.ig !== undefined && u.ig !== ig && u.ig) await this.ctx.storage.delete("n:" + u.ig + ":" + ln);
     u.ig = ig;
   }
+  /* who is asking: a signed-in online account (token), or a device account that published its profile (name + key) */
+  async who(b) {
+    const S = this.ctx.storage;
+    if (b && typeof b.tok === "string" && /^\w{20,80}$/.test(b.tok)) {
+      const ln = await S.get("t:" + b.tok); const u = ln && await S.get("u:" + ln);
+      return u && (u.tok || []).includes(b.tok) ? ln : "";
+    }
+    if (b && validName(b.u) && typeof b.k === "string" && b.k.length >= 20 && b.k.length <= 128) {
+      const ln = b.u.toLowerCase(), kh = hex(await crypto.subtle.digest("SHA-256", enc.encode("bcpub|" + b.k)));
+      return (await S.get("k:" + ln)) === kh ? ln : "";
+    }
+    return "";
+  }
+  async fget(ln) { const f = await this.ctx.storage.get("f:" + ln); return Object.assign({ fr: [], in: [], out: [], un: {} }, f || {}); }
+  async exists(ln) { return !!(await this.ctx.storage.get("p:" + ln)); }
+  async friends(p, b, auth, ip) {
+    const S = this.ctx.storage, R = (status, body) => ({ status, body });
+    if (this.limited("f" + ip, 90)) return R(429, { error: "Slow down a little." });
+    const bm = /^Bearer (\w{20,80})$/.exec(auth || "");
+    const me = await this.who(bm ? Object.assign({}, b, { tok: bm[1] }) : b);
+    if (!me) return R(401, { error: "Sign in to use friends." });
+    const other = String(b.to || b.w || "").toLowerCase();
+    const card = async ln => { const pp = await S.get("p:" + ln); return { ln, u: pp ? pp.name : ln, ig: pp ? pp.ig : "", t: pp ? pp.t : "noob", cfg: pp ? pp.cfg : null }; };
+    const F = await this.fget(me);
+    if (p === "/api/fr/get") {
+      return R(200, { me, fr: await Promise.all(F.fr.map(card)), in: await Promise.all(F.in.map(card)), out: F.out.slice(), un: F.un });
+    }
+    if (!validName(other) || other === me) return R(400, { error: "Pick a player." });
+    const G = await this.fget(other), push = [];
+    const save = async () => { await S.put({ ["f:" + me]: F, ["f:" + other]: G }); };
+    if (p === "/api/fr/req") {
+      if (!(await this.exists(other))) return R(404, { error: "No player with that account name." });
+      if (F.fr.includes(other)) return R(200, { ok: 1, msg: "You are already friends." });
+      if (F.in.includes(other)) { // they asked first: now friends
+        F.in = F.in.filter(x => x !== other); G.out = G.out.filter(x => x !== me); F.fr.push(me === other ? "" : other); G.fr.push(me);
+        await save(); push.push([other, { t: "fr", k: "acc", u: me }]); return R(200, { ok: 1, msg: "You are now friends!", push });
+      }
+      if (F.fr.length >= 100) return R(400, { error: "You have 100 friends already." });
+      if (!F.out.includes(other)) F.out.push(other); if (!G.in.includes(me)) G.in.push(me);
+      F.out = F.out.slice(-50); G.in = G.in.slice(-50);
+      await save(); push.push([other, { t: "fr", k: "req", u: me }]); return R(200, { ok: 1, msg: "Friend request sent.", push });
+    }
+    if (p === "/api/fr/acc") {
+      if (!F.in.includes(other)) return R(400, { error: "No request from that player." });
+      F.in = F.in.filter(x => x !== other); G.out = G.out.filter(x => x !== me);
+      if (!F.fr.includes(other)) F.fr.push(other); if (!G.fr.includes(me)) G.fr.push(me);
+      await save(); push.push([other, { t: "fr", k: "acc", u: me }]); return R(200, { ok: 1, push });
+    }
+    if (p === "/api/fr/dec") { F.in = F.in.filter(x => x !== other); F.out = F.out.filter(x => x !== other); G.out = G.out.filter(x => x !== me); G.in = G.in.filter(x => x !== me); await save(); return R(200, { ok: 1 }); }
+    if (p === "/api/fr/rm") { F.fr = F.fr.filter(x => x !== other); G.fr = G.fr.filter(x => x !== me); await save(); push.push([other, { t: "fr", k: "rm", u: me }]); return R(200, { ok: 1, push }); }
+    const key = "dm:" + [me, other].sort().join(":");
+    if (p === "/api/dm/get") {
+      if (F.un[other]) { delete F.un[other]; await S.put("f:" + me, F); }
+      return R(200, { list: ((await S.get(key)) || []).slice(-60) });
+    }
+    if (p === "/api/dm/send") {
+      if (!F.fr.includes(other)) return R(403, { error: "You can only message friends." });
+      const m = String(b.m || "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 300);
+      let inv = null;
+      if (b.inv && typeof b.inv === "object" && /^(room|dc)$/.test(b.inv.k) && /^[A-Z]{5}$/.test(b.inv.code)) inv = { k: b.inv.k, code: b.inv.code };
+      if (!m && !inv) return R(400, { error: "Type a message." });
+      const pp = await S.get("p:" + me);
+      const msg = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), f: me, fu: pp ? pp.name : me, fi: pp ? pp.ig : "", to: other, m, inv, ts: Date.now() };
+      const list = ((await S.get(key)) || []).concat(msg).slice(-60);
+      G.un[me] = Math.min(99, (G.un[me] || 0) + 1);
+      await S.put({ [key]: list, ["f:" + other]: G });
+      push.push([other, Object.assign({ t: "dm" }, msg)]);
+      return R(200, { ok: 1, msg, push });
+    }
+    return R(404, { error: "Not found" });
+  }
+  async parkour(p, b, auth, ip) {
+    const S = this.ctx.storage, R = (status, body) => ({ status, body });
+    const idx = async () => (await S.get("pki")) || [];
+    if (p === "/api/pk/list") {
+      if (this.limited("l" + ip, 60)) return R(429, { error: "Slow down a little." });
+      let L = await idx(); const q = String(b.q || "").toLowerCase().slice(0, 24);
+      if (q) L = L.filter(x => x.n.toLowerCase().includes(q) || String(x.by).toLowerCase().includes(q));
+      if (b.sort === "top") L = L.slice().sort((a, c) => (c.lk * 3 + c.cl) - (a.lk * 3 + a.cl));
+      else if (b.sort === "plays") L = L.slice().sort((a, c) => c.pl - a.pl);
+      else L = L.slice().sort((a, c) => c.ts - a.ts);
+      return R(200, { list: L.slice(0, 60) });
+    }
+    if (p === "/api/pk/get") {
+      if (this.limited("g" + ip, 60)) return R(429, { error: "Slow down a little." });
+      const lv = await S.get("pk:" + String(b.id || "").slice(0, 20));
+      if (!lv) return R(404, { error: "That level is gone." });
+      const L = await idx(), e = L.find(x => x.id === lv.id); if (e) { e.pl++; await S.put("pki", L); }
+      return R(200, { lv: { id: lv.id, n: lv.n, m: lv.m, by: lv.by } });
+    }
+    if (p === "/api/pk/clear" || p === "/api/pk/like") {
+      if (this.limited("c" + ip, 30)) return R(429, { error: "Slow down a little." });
+      const id = String(b.id || "").slice(0, 20), L = await idx(), e = L.find(x => x.id === id);
+      if (!e) return R(404, { error: "That level is gone." });
+      if (p === "/api/pk/clear") e.cl++; else { const k = "pkl:" + id + ":" + String(b.who || ip).slice(0, 40); if (await S.get(k)) return R(200, { ok: 1, lk: e.lk }); await S.put(k, 1); e.lk++; }
+      await S.put("pki", L); return R(200, { ok: 1, lk: e.lk });
+    }
+    if (p === "/api/pk/pub") {
+      if (this.limited("u" + ip, 6)) return R(429, { error: "Too many uploads. Wait a minute." });
+      const bm = /^Bearer (\w{20,80})$/.exec(auth || "");
+      const me = await this.who(bm ? Object.assign({}, b, { tok: bm[1] }) : b);
+      if (!me) return R(401, { error: "Sign in to publish levels." });
+      const lv = b.lv || {}, n = String(lv.n || "").replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, 24) || "My level";
+      const m = Array.isArray(lv.m) ? lv.m.slice(0, 40).map(r => String(r).slice(0, 150)) : [];
+      if (m.length < 3 || m.some(r => !/^[.#=~J><^vLSCGMV]*$/.test(r))) return R(400, { error: "That level has something wrong in it." });
+      const all = m.join(""); if ((all.match(/S/g) || []).length !== 1 || !all.includes("G")) return R(400, { error: "A level needs one start (S) and a goal (G)." });
+      let L = await idx(); const mine = L.filter(x => x.byl === me);
+      const pp = await S.get("p:" + me);
+      const old = lv.id && mine.find(x => x.id === lv.id);
+      if (!old && mine.length >= 30) return R(400, { error: "You can have 30 levels online. Delete one first." });
+      const id = old ? old.id : "pk" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
+      const by = pp ? (pp.ig || pp.name) : me;
+      await S.put("pk:" + id, { id, n, m, by, byl: me, ts: Date.now() });
+      if (old) Object.assign(old, { n, by, w: Math.max(...m.map(r => r.length)), h: m.length, ts: Date.now() });
+      else L.push({ id, n, by, byl: me, w: Math.max(...m.map(r => r.length)), h: m.length, ts: Date.now(), pl: 0, cl: 0, lk: 0 });
+      if (L.length > 600) L = L.sort((a, c) => (c.lk * 3 + c.cl + c.ts / 1e10) - (a.lk * 3 + a.cl + a.ts / 1e10)).slice(0, 600);
+      await S.put("pki", L);
+      return R(200, { ok: 1, id });
+    }
+    if (p === "/api/pk/del") {
+      const bm = /^Bearer (\w{20,80})$/.exec(auth || "");
+      const me = await this.who(bm ? Object.assign({}, b, { tok: bm[1] }) : b);
+      const id = String(b.id || "").slice(0, 20), L = await idx(), e = L.find(x => x.id === id);
+      if (!me || !e || e.byl !== me) return R(403, { error: "That is not your level." });
+      await S.put("pki", L.filter(x => x.id !== id)); await S.delete("pk:" + id); return R(200, { ok: 1 });
+    }
+    return R(404, { error: "Not found" });
+  }
   async api(p, b, auth, ip) {
     const S = this.ctx.storage, R = (status, body) => ({ status, body });
+    if (p.startsWith("/api/fr/") || p.startsWith("/api/dm/")) return this.friends(p, b, auth, ip);
+    if (p.startsWith("/api/pk/")) return this.parkour(p, b, auth, ip);
     if (p === "/api/pub") {
       // accounts that live on players' devices publish their public profile here. The first device to
       // publish a name claims it with a secret made from that account's password (the same on every device).
