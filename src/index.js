@@ -32,7 +32,7 @@ export default {
     const url = new URL(req.url), p = url.pathname;
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     try {
-      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 5, cf: 1, ann: 1, fr: 1, pk: 1, lobby: ok }); }
+      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 8, cf: 1, ann: 1, fr: 1, pk: 1, rn: 1, ac: 1, lb: 1, br: 1, lobby: ok }); }
       if (p === "/ws") {
         const r = url.searchParams.get("r") || "";
         if (!PEER_RE.test(r) || req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
@@ -214,6 +214,14 @@ async function hashPw(pw, salt) {
   const k = await crypto.subtle.importKey("raw", enc.encode(pw), "PBKDF2", false, ["deriveBits"]);
   return hex(await crypto.subtle.deriveBits({ name: "PBKDF2", salt: enc.encode(salt), iterations: 20000, hash: "SHA-256" }, k, 256));
 }
+const BAN_PUB = { kty: "EC", crv: "P-256", x: "CO3v1likwxTl6OLX9U4t6Hy6U-l2HxCu4KKekJtp19o", y: "h4OhuozQ1233bWXIT9RNVO3nrVp32yOY42m9iBlEn84", ext: true };
+let BAN_KEY = null;
+const b64u = s => { const t = atob(String(s).replace(/-/g, "+").replace(/_/g, "/")), a = new Uint8Array(t.length); for (let i = 0; i < t.length; i++) a[i] = t.charCodeAt(i); return a; };
+/* checks a message signed with a ban key (owner and admins) */
+async function sigOk(msg, sig) {
+  try { if (typeof sig !== "string" || sig.length > 200) return false; BAN_KEY = BAN_KEY || await crypto.subtle.importKey("jwk", BAN_PUB, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]); return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, BAN_KEY, b64u(sig), enc.encode(msg)); } catch { return false; }
+}
+const AC_BAN = 3 * 864e5;
 const validName = u => typeof u === "string" && /^[A-Za-z0-9_]{3,16}$/.test(u);
 const validPw = p => typeof p === "string" && p.length >= 4 && p.length <= 100;
 /* the public part of an account: what other players see when they search */
@@ -269,6 +277,109 @@ export class Accounts extends DurableObject {
       return (await S.get("k:" + ln)) === kh ? ln : "";
     }
     return "";
+  }
+  async moveAcct(ol, nl, nu) {
+    const S = this.ctx.storage, same = ol === nl, sw = x => x === ol ? nl : x;
+    const u = await S.get("u:" + ol);
+    if (u) {
+      u.name = nu; const put = { ["u:" + nl]: u }; for (const t of u.tok || []) put["t:" + t] = nl;
+      const pp = await S.get("p:" + ol); if (pp && pp.ig) await S.delete("n:" + pp.ig.toLowerCase() + ":" + ol);
+      if (!same) await S.delete(["u:" + ol, "p:" + ol]);
+      await S.put(Object.assign(put, profKeys(nl, u)));
+    } else {
+      const pp = await S.get("p:" + ol);
+      if (pp) { if (pp.ig) await S.delete("n:" + pp.ig.toLowerCase() + ":" + ol); if (!same) await S.delete("p:" + ol); pp.name = nu; const put = { ["p:" + nl]: pp }; if (pp.ig) put["n:" + pp.ig.toLowerCase() + ":" + nl] = nl; await S.put(put); }
+    }
+    if (same) return;
+    const kh = await S.get("k:" + ol); if (kh) { await S.put("k:" + nl, kh); await S.delete("k:" + ol); }
+    const F = await S.get("f:" + ol);
+    if (F) {
+      await S.put("f:" + nl, F); await S.delete("f:" + ol);
+      for (const x of new Set([...(F.fr || []), ...(F.in || []), ...(F.out || [])])) {
+        const G = await S.get("f:" + x); if (!G) continue;
+        G.fr = (G.fr || []).map(sw); G.in = (G.in || []).map(sw); G.out = (G.out || []).map(sw);
+        if (G.un && G.un[ol] != null) { G.un[nl] = G.un[ol]; delete G.un[ol]; }
+        await S.put("f:" + x, G);
+        const ok = "dm:" + [ol, x].sort().join(":"), L = await S.get(ok);
+        if (L) { for (const m of L) { if (m.f === ol) { m.f = nl; m.fu = nu; } if (m.to === ol) m.to = nl; } await S.put("dm:" + [nl, x].sort().join(":"), L); await S.delete(ok); }
+      }
+    }
+    const L = await S.get("pki");
+    if (L && L.some(e => e.byl === ol)) {
+      for (const e of L) if (e.byl === ol) { e.byl = nl; const lv = await S.get("pk:" + e.id); if (lv) { lv.byl = nl; await S.put("pk:" + e.id, lv); } }
+      await S.put("pki", L);
+    }
+  }
+  /* an active ban on this account, or null */
+  async banOf(ln) {
+    const S = this.ctx.storage, x = ln && await S.get("ban:" + ln);
+    if (!x) return null;
+    if (x.d && Date.now() >= x.ts + x.d) { await S.delete("ban:" + ln); return null; }
+    return x;
+  }
+  async me(b, auth) { const bm = /^Bearer (\w{20,80})$/.exec(auth || ""); return this.who(bm ? Object.assign({}, b, { tok: bm[1] }) : b); }
+  async acBan(ln, why) { const x = { ts: Date.now(), d: AC_BAN, ac: 1, why }; await this.ctx.storage.put("ban:" + ln, x); return x; }
+  /* anti-cheat: the game reports its own fingerprint and what the player owns; impossible jumps get the account banned */
+  async anticheat(p, b, auth, ip) {
+    const S = this.ctx.storage, R = (status, body) => ({ status, body }), now = Date.now();
+    if (p === "/api/ac/sync") {
+      if (this.limited("y" + ip, 30)) return R(429, { error: "Slow down a little." });
+      const me = await this.me(b, auth);
+      if (!me) return R(401, { error: "Sign in again" });
+      if (typeof b.dv === "string" && /^s[a-z0-9]{8,14}$/.test(b.dv)) await S.put("dv:" + me, b.dv);
+      let ban = await this.banOf(me);
+      if (ban) return R(200, { ban });
+      const adm = b.adm && typeof b.adm === "object" && Math.abs(now - (+b.adm.ts || 0)) < 6e5 && await sigOk("acadm|" + me + "|" + b.adm.ts, b.adm.sig);
+      if (!adm) {
+        const fpOk = typeof b.fh === "string" && /^[0-9a-f]{64}$/.test(b.fh) && await sigOk("fp|" + b.fh, b.fs);
+        if (!fpOk) return R(200, { ban: await this.acBan(me, "fp") });
+      }
+      const o = Array.isArray(b.o) ? [...new Set(b.o.filter(x => typeof x === "string" && x.length <= 40))].slice(0, 3000) : [];
+      const c = Math.max(0, Math.min(1e12, +b.c || 0));
+      const prev = await S.get("inv:" + me);
+      if (prev && !adm) {
+        const dt = Math.max(0, Math.min(3600, (now - prev.t) / 1000)), earn = 30000 + dt * 60, had = new Set(prev.o || []);
+        const added = o.filter(x => !had.has(x)).length, extra = added - 25;
+        let bad = "";
+        if (c - prev.c > 12e6 + earn) bad = "coins";
+        else if (extra > 0 && prev.c + earn - c < extra * 300) bad = "abilities";
+        if (bad) return R(200, { ban: await this.acBan(me, bad) });
+      }
+      await S.put("inv:" + me, { c, o, t: now, adm: adm ? 1 : 0 });
+      return R(200, { ok: 1 });
+    }
+    if (p === "/api/ac/st") {
+      // hosts ask this when someone joins their game
+      if (this.limited("z" + ip, 120)) return R(429, { error: "Slow down a little." });
+      const ln = String(b.u || "").toLowerCase(); if (!validName(ln)) return R(200, { ok: 1 });
+      const ban = await this.banOf(ln), inv = await S.get("inv:" + ln);
+      return R(200, { ban: ban ? { ac: ban.ac ? 1 : 0 } : null, o: inv ? inv.o : null });
+    }
+    if (p === "/api/ac/ban") {
+      // an admin or the owner bans an account (works when that player is offline too)
+      if (this.limited("x" + ip, 30)) return R(429, { error: "Slow down a little." });
+      const ln = String(b.u || "").toLowerCase(), ts = +b.ts || 0, d = Math.max(0, Math.min(31536e6, Math.floor(+b.d || 0)));
+      if (!validName(ln) || typeof b.dv !== "string" || !/^s[a-z0-9]{8,14}$/.test(b.dv)) return R(400, { error: "Pick a player." });
+      if (Math.abs(now - ts) > 6e5) return R(400, { error: "Your clock is off. Try again." });
+      const msg = (b.ob ? "oban|" : "ban|") + b.dv + "|" + ts + (d ? "|" + d : "");
+      if (!await sigOk(msg, b.sig)) return R(403, { error: "Add your ban key first." });
+      const old = await this.banOf(ln); if (old && old.ob && !b.ob) return R(403, { error: "The owner banned this player already." });
+      const r = String(b.r || "").replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, 80);
+      await S.put("ban:" + ln, Object.assign({ ts, d, ob: b.ob ? 1 : 0, dv: b.dv, sig: b.sig }, r ? { r } : {}));
+      return R(200, { ok: 1 });
+    }
+    if (p === "/api/ac/unban") {
+      // the banned player's game passes on a signed unban from an admin or the owner
+      if (this.limited("w" + ip, 30)) return R(429, { error: "Slow down a little." });
+      const ln = String(b.u || "").toLowerCase(), ban = await this.banOf(ln);
+      if (!ban) return R(200, { ok: 1 });
+      if (+b.bt !== ban.ts || typeof b.dv !== "string") return R(400, { error: "That unban is for a different ban." });
+      const ok = await sigOk("ounban|" + b.dv + "|" + b.bt, b.sig) || (!ban.ob && await sigOk("unban|" + b.dv + "|" + b.bt, b.sig));
+      if (!ok) return R(403, { error: "Not a real unban." });
+      await S.delete("ban:" + ln);
+      return R(200, { ok: 1 });
+    }
+    return R(404, { error: "Not found" });
   }
   async fget(ln) { const f = await this.ctx.storage.get("f:" + ln); return Object.assign({ fr: [], in: [], out: [], un: {} }, f || {}); }
   async exists(ln) { return !!(await this.ctx.storage.get("p:" + ln)); }
@@ -335,17 +446,42 @@ export class Accounts extends DurableObject {
       if (this.limited("l" + ip, 60)) return R(429, { error: "Slow down a little." });
       let L = await idx(); const q = String(b.q || "").toLowerCase().slice(0, 24);
       if (q) L = L.filter(x => x.n.toLowerCase().includes(q) || String(x.by).toLowerCase().includes(q));
+      if (b.u === 1) L = L.filter(x => x.u); else if (b.u === 0) L = L.filter(x => !x.u);
       if (b.sort === "top") L = L.slice().sort((a, c) => (c.lk * 3 + c.cl) - (a.lk * 3 + a.cl));
       else if (b.sort === "plays") L = L.slice().sort((a, c) => c.pl - a.pl);
       else L = L.slice().sort((a, c) => c.ts - a.ts);
       return R(200, { list: L.slice(0, 60) });
+    }
+    if (p === "/api/pk/lb") {
+      // leaderboards for built-in (b:/u:) and online (o:) parkour levels (lk). Send t (ms) to post your time.
+      if (this.limited("b" + ip, 90)) return R(429, { error: "Slow down a little." });
+      const k = String(b.lk || "");
+      if (!/^[bu]:[^\u0000-\u001f<>]{1,30}$/.test(k) && !/^o:\w{1,20}$/.test(k)) return R(400, { error: "Pick a level." });
+      const L = (await S.get("lb:" + k)) || [];
+      const me = await this.me(b, auth);
+      if (b.t !== undefined && b.t !== null) {
+        if (!me) return R(401, { error: "Sign in to put your time on the board." });
+        if (await this.banOf(me)) return R(403, { error: "You are banned." });
+        if (this.limited("bs" + me, 30)) return R(429, { error: "Slow down a little." });
+        const t = Math.round(+b.t);
+        if (!(t >= 1500 && t < 36e5)) return R(400, { error: "That time does not look right." });
+        const n = String(b.n || me).replace(/[\u0000-\u001f<>&"]/g, "").trim().slice(0, 16) || me;
+        const i = L.findIndex(x => x.u === me);
+        if (i < 0 || t < L[i].t || (t === L[i].t && n !== L[i].n)) {
+          if (i >= 0) L.splice(i, 1);
+          L.push({ u: me, n, t, at: Date.now() }); L.sort((a, c) => a.t - c.t || a.at - c.at); if (L.length > 100) L.length = 100;
+          await S.put("lb:" + k, L);
+        }
+      }
+      const r = me ? L.findIndex(x => x.u === me) : -1;
+      return R(200, { list: L.slice(0, 20).map(x => ({ u: x.u, n: x.n, t: x.t })), me: r >= 0 ? { rank: r + 1, t: L[r].t } : null, total: L.length });
     }
     if (p === "/api/pk/get") {
       if (this.limited("g" + ip, 60)) return R(429, { error: "Slow down a little." });
       const lv = await S.get("pk:" + String(b.id || "").slice(0, 20));
       if (!lv) return R(404, { error: "That level is gone." });
       const L = await idx(), e = L.find(x => x.id === lv.id); if (e) { e.pl++; await S.put("pki", L); }
-      return R(200, { lv: { id: lv.id, n: lv.n, m: lv.m, by: lv.by } });
+      return R(200, { lv: { id: lv.id, n: lv.n, m: lv.m, by: lv.by, u: lv.u ? 1 : 0 } });
     }
     if (p === "/api/pk/clear" || p === "/api/pk/like") {
       if (this.limited("c" + ip, 30)) return R(429, { error: "Slow down a little." });
@@ -361,7 +497,8 @@ export class Accounts extends DurableObject {
       if (!me) return R(401, { error: "Sign in to publish levels." });
       const lv = b.lv || {}, n = String(lv.n || "").replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, 24) || "My level";
       const m = Array.isArray(lv.m) ? lv.m.slice(0, 40).map(r => String(r).slice(0, 150)) : [];
-      if (m.length < 3 || m.some(r => !/^[.#=~J><^vLSCGMV]*$/.test(r))) return R(400, { error: "That level has something wrong in it." });
+      const ult = !!lv.u;
+      if (m.length < 3 || m.some(r => !(ult ? /^[.#=~J><^vLSCGMVBTRXDKEFZ]*$/ : /^[.#=~J><^vLSCGMV]*$/).test(r))) return R(400, { error: "That level has something wrong in it." });
       const all = m.join(""); if ((all.match(/S/g) || []).length !== 1 || !all.includes("G")) return R(400, { error: "A level needs one start (S) and a goal (G)." });
       let L = await idx(); const mine = L.filter(x => x.byl === me);
       const pp = await S.get("p:" + me);
@@ -369,9 +506,9 @@ export class Accounts extends DurableObject {
       if (!old && mine.length >= 30) return R(400, { error: "You can have 30 levels online. Delete one first." });
       const id = old ? old.id : "pk" + Date.now().toString(36) + Math.random().toString(36).slice(2, 5);
       const by = pp ? (pp.ig || pp.name) : me;
-      await S.put("pk:" + id, { id, n, m, by, byl: me, ts: Date.now() });
-      if (old) Object.assign(old, { n, by, w: Math.max(...m.map(r => r.length)), h: m.length, ts: Date.now() });
-      else L.push({ id, n, by, byl: me, w: Math.max(...m.map(r => r.length)), h: m.length, ts: Date.now(), pl: 0, cl: 0, lk: 0 });
+      await S.put("pk:" + id, { id, n, m, by, byl: me, ts: Date.now(), u: ult ? 1 : 0 });
+      if (old) Object.assign(old, { n, by, w: Math.max(...m.map(r => r.length)), h: m.length, ts: Date.now(), u: ult ? 1 : 0 });
+      else L.push({ id, n, by, byl: me, w: Math.max(...m.map(r => r.length)), h: m.length, ts: Date.now(), pl: 0, cl: 0, lk: 0, u: ult ? 1 : 0 });
       if (L.length > 600) L = L.sort((a, c) => (c.lk * 3 + c.cl + c.ts / 1e10) - (a.lk * 3 + a.cl + a.ts / 1e10)).slice(0, 600);
       await S.put("pki", L);
       return R(200, { ok: 1, id });
@@ -387,8 +524,21 @@ export class Accounts extends DurableObject {
   }
   async api(p, b, auth, ip) {
     const S = this.ctx.storage, R = (status, body) => ({ status, body });
-    if (p.startsWith("/api/fr/") || p.startsWith("/api/dm/")) return this.friends(p, b, auth, ip);
-    if (p.startsWith("/api/pk/")) return this.parkour(p, b, auth, ip);
+    if (p.startsWith("/api/fr/") || p.startsWith("/api/dm/")) { if (p !== "/api/fr/get" && p !== "/api/dm/get" && await this.banOf(await this.me(b, auth))) return R(403, { error: "You are banned." }); return this.friends(p, b, auth, ip); }
+    if (p.startsWith("/api/ac/")) return this.anticheat(p, b, auth, ip);
+    if (p.startsWith("/api/pk/")) { if (p === "/api/pk/pub" && await this.banOf(await this.me(b, auth))) return R(403, { error: "You are banned." }); return this.parkour(p, b, auth, ip); }
+    if (p === "/api/rename") {
+      // change an account name (online accounts and device accounts). Friends, chats and levels move with it.
+      if (this.limited("r" + ip, 10)) return R(429, { error: "Too many tries. Wait a minute." });
+      const bm = /^Bearer (\w{20,80})$/.exec(auth || "");
+      const me = await this.who(bm ? Object.assign({}, b, { tok: bm[1] }) : b);
+      if (!me) return R(401, { error: "Please sign in again" });
+      if (!validName(b.nu)) return R(400, { error: "Account name: 3 to 16 letters, numbers or _" });
+      const nl = b.nu.toLowerCase();
+      if (nl !== me && ((await S.get("u:" + nl)) || (await S.get("k:" + nl)))) return R(409, { error: "That account name is taken. Pick another one." });
+      await this.moveAcct(me, nl, b.nu);
+      return R(200, { ok: 1, name: b.nu });
+    }
     if (p === "/api/pub") {
       // accounts that live on players' devices publish their public profile here. The first device to
       // publish a name claims it with a secret made from that account's password (the same on every device).
@@ -403,8 +553,11 @@ export class Accounts extends DurableObject {
       const u = { name: b.u, save: { prof: { t: b.t, d: typeof b.d === "string" ? b.d : "" } }, cfg: Object.assign({}, b.cfg && typeof b.cfg === "object" ? b.cfg : {}, { name: typeof b.ig === "string" ? b.ig : "" }) };
       const prev = await S.get("p:" + ln), pp = pubProf(u);
       if (prev && prev.ig && prev.ig.toLowerCase() !== pp.ig.toLowerCase()) await S.delete("n:" + prev.ig.toLowerCase() + ":" + ln);
-      await S.put({ ...profKeys(ln, u), ["k:" + ln]: kh });
-      return R(200, { ok: true });
+      const put = { ...profKeys(ln, u), ["k:" + ln]: kh };
+      if (typeof b.dv === "string" && /^s[a-z0-9]{8,14}$/.test(b.dv)) put["dv:" + ln] = b.dv;
+      await S.put(put);
+      const ban = await this.banOf(ln);
+      return R(200, ban ? { ok: true, ban } : { ok: true });
     }
     if (p === "/api/ann") {
       // admins only: the password is checked the same way the game checks it
@@ -438,7 +591,9 @@ export class Accounts extends DurableObject {
         const got = need.length ? await S.get(need.slice(0, 15 - out.size).map(ln => "p:" + ln)) : new Map();
         for (const [k, v] of got) if (v && v.name) out.set(k.slice(2), v);
       }
-      return R(200, { players: [...out.values()].slice(0, 15) });
+      const list = [...out.entries()].slice(0, 15), lns = list.map(([ln]) => ln);
+      const dvs = lns.length ? await S.get(lns.map(ln => "dv:" + ln)) : new Map(), bans = lns.length ? await S.get(lns.map(ln => "ban:" + ln)) : new Map();
+      return R(200, { players: list.map(([ln, v]) => { const bn = bans.get("ban:" + ln); return Object.assign({}, v, { dv: dvs.get("dv:" + ln) || "", bn: bn && !(bn.d && Date.now() >= bn.ts + bn.d) ? (bn.ac ? 2 : bn.ob ? 3 : 1) : 0 }); }) });
     }
     if (p === "/api/signup" || p === "/api/login") {
       if (this.limited(ip)) return R(429, { error: "Too many tries. Wait a minute." });
@@ -447,7 +602,7 @@ export class Accounts extends DurableObject {
       const ln = b.u.toLowerCase();
       let u = await S.get("u:" + ln);
       if (p === "/api/signup") {
-        if (u) return R(409, { error: "That username is taken" });
+        if (u || await S.get("k:" + ln)) return R(409, { error: "That username is taken" });
         const salt = hex(crypto.getRandomValues(new Uint8Array(12)));
         u = { name: b.u, salt, hash: await hashPw(b.p, salt), save: b.save && typeof b.save === "object" ? b.save : null, cfg: b.cfg && typeof b.cfg === "object" ? b.cfg : null, created: Date.now(), tok: [] };
       } else if (!u || u.hash !== await hashPw(b.p, u.salt)) return R(401, { error: "Wrong username or password" });
