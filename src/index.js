@@ -32,7 +32,7 @@ export default {
     const url = new URL(req.url), p = url.pathname;
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     try {
-      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 8, cf: 1, ann: 1, fr: 1, pk: 1, rn: 1, ac: 1, lb: 1, br: 1, lobby: ok }); }
+      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 10, cf: 1, ann: 1, fr: 1, pk: 1, rn: 1, ac: 1, lb: 1, lbs: 1, acl: 1, sb: 1, br: 1, lobby: ok }); }
       if (p === "/ws") {
         const r = url.searchParams.get("r") || "";
         if (!PEER_RE.test(r) || req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
@@ -315,10 +315,14 @@ export class Accounts extends DurableObject {
     const S = this.ctx.storage, x = ln && await S.get("ban:" + ln);
     if (!x) return null;
     if (x.d && Date.now() >= x.ts + x.d) { await S.delete("ban:" + ln); return null; }
+    // amnesty: anti-cheat bans made before X99 were far too strict, so they are lifted
+    if (x.ac && !x.v) { await S.delete("ban:" + ln); await S.delete("inv:" + ln); return null; }
     return x;
   }
   async me(b, auth) { const bm = /^Bearer (\w{20,80})$/.exec(auth || ""); return this.who(bm ? Object.assign({}, b, { tok: bm[1] }) : b); }
-  async acBan(ln, why) { const x = { ts: Date.now(), d: AC_BAN, ac: 1, why }; await this.ctx.storage.put("ban:" + ln, x); return x; }
+  /* X99: suspicious things are only flagged for admins; automatic bans only for impossible jumps */
+  async acFlag(ln, why) { const k = "flag:" + ln, f = (await this.ctx.storage.get(k)) || { n: 0, why: [] }; f.n++; f.ts = Date.now(); if (!f.why.includes(why)) f.why.push(why); await this.ctx.storage.put(k, f); }
+  async acBan(ln, why) { const x = { ts: Date.now(), d: AC_BAN, ac: 1, why, v: 99 }; await this.ctx.storage.put("ban:" + ln, x); return x; }
   /* anti-cheat: the game reports its own fingerprint and what the player owns; impossible jumps get the account banned */
   async anticheat(p, b, auth, ip) {
     const S = this.ctx.storage, R = (status, body) => ({ status, body }), now = Date.now();
@@ -328,11 +332,12 @@ export class Accounts extends DurableObject {
       if (!me) return R(401, { error: "Sign in again" });
       if (typeof b.dv === "string" && /^s[a-z0-9]{8,14}$/.test(b.dv)) await S.put("dv:" + me, b.dv);
       let ban = await this.banOf(me);
+      // amnesty: anti-cheat bans from before X99 were too strict, so they are lifted
       if (ban) return R(200, { ban });
       const adm = b.adm && typeof b.adm === "object" && Math.abs(now - (+b.adm.ts || 0)) < 6e5 && await sigOk("acadm|" + me + "|" + b.adm.ts, b.adm.sig);
       if (!adm) {
         const fpOk = typeof b.fh === "string" && /^[0-9a-f]{64}$/.test(b.fh) && await sigOk("fp|" + b.fh, b.fs);
-        if (!fpOk) return R(200, { ban: await this.acBan(me, "fp") });
+        if (!fpOk) await this.acFlag(me, "fp");
       }
       const o = Array.isArray(b.o) ? [...new Set(b.o.filter(x => typeof x === "string" && x.length <= 40))].slice(0, 3000) : [];
       const c = Math.max(0, Math.min(1e12, +b.c || 0));
@@ -341,9 +346,11 @@ export class Accounts extends DurableObject {
         const dt = Math.max(0, Math.min(3600, (now - prev.t) / 1000)), earn = 30000 + dt * 60, had = new Set(prev.o || []);
         const added = o.filter(x => !had.has(x)).length, extra = added - 25;
         let bad = "";
-        if (c - prev.c > 12e6 + earn) bad = "coins";
-        else if (extra > 0 && prev.c + earn - c < extra * 300) bad = "abilities";
-        if (bad) return R(200, { ban: await this.acBan(me, bad) });
+        if (c - prev.c > 1e9) bad = "coins";
+        else if (added >= 175 && c >= prev.c) bad = "abilities";
+        if (bad) { await S.put("inv:" + me, { c, o, t: now, adm: 0 }); return R(200, { ban: await this.acBan(me, bad) }); }
+        if (c - prev.c > 12e6 + earn) await this.acFlag(me, "coins");
+        else if (extra > 0 && prev.c + earn - c < extra * 300) await this.acFlag(me, "abilities");
       }
       await S.put("inv:" + me, { c, o, t: now, adm: adm ? 1 : 0 });
       return R(200, { ok: 1 });
@@ -451,6 +458,28 @@ export class Accounts extends DurableObject {
       else if (b.sort === "plays") L = L.slice().sort((a, c) => c.pl - a.pl);
       else L = L.slice().sort((a, c) => c.ts - a.ts);
       return R(200, { list: L.slice(0, 60) });
+    }
+    if (p === "/api/pk/lbsync") {
+      // after signing in, the game uploads all your saved best times at once
+      if (this.limited("b" + ip, 90)) return R(429, { error: "Slow down a little." });
+      const me = await this.me(b, auth);
+      if (!me) return R(401, { error: "Sign in to put your times on the boards." });
+      if (await this.banOf(me)) return R(403, { error: "You are banned." });
+      if (this.limited("bz" + me, 4)) return R(429, { error: "Slow down a little." });
+      const n = String(b.n || me).replace(/[\u0000-\u001f<>&"]/g, "").trim().slice(0, 16) || me;
+      const T = Array.isArray(b.times) ? b.times.slice(0, 150) : [];
+      let up = 0;
+      for (const x of T) {
+        const k = String(x && x.lk || ""), t = Math.round(+(x && x.t));
+        if (!/^[bu]:[^\u0000-\u001f<>]{1,30}$/.test(k) && !/^o:\w{1,20}$/.test(k)) continue;
+        if (!(t >= 1500 && t < 36e5)) continue;
+        const L = (await S.get("lb:" + k)) || [], i = L.findIndex(q => q.u === me);
+        if (i >= 0 && L[i].t <= t) continue;
+        if (i >= 0) L.splice(i, 1);
+        L.push({ u: me, n, t, at: Date.now() }); L.sort((a, c) => a.t - c.t || a.at - c.at); if (L.length > 100) L.length = 100;
+        await S.put("lb:" + k, L); up++;
+      }
+      return R(200, { ok: 1, up });
     }
     if (p === "/api/pk/lb") {
       // leaderboards for built-in (b:/u:) and online (o:) parkour levels (lk). Send t (ms) to post your time.
@@ -592,8 +621,8 @@ export class Accounts extends DurableObject {
         for (const [k, v] of got) if (v && v.name) out.set(k.slice(2), v);
       }
       const list = [...out.entries()].slice(0, 15), lns = list.map(([ln]) => ln);
-      const dvs = lns.length ? await S.get(lns.map(ln => "dv:" + ln)) : new Map(), bans = lns.length ? await S.get(lns.map(ln => "ban:" + ln)) : new Map();
-      return R(200, { players: list.map(([ln, v]) => { const bn = bans.get("ban:" + ln); return Object.assign({}, v, { dv: dvs.get("dv:" + ln) || "", bn: bn && !(bn.d && Date.now() >= bn.ts + bn.d) ? (bn.ac ? 2 : bn.ob ? 3 : 1) : 0 }); }) });
+      const dvs = lns.length ? await S.get(lns.map(ln => "dv:" + ln)) : new Map(), bans = lns.length ? await S.get(lns.map(ln => "ban:" + ln)) : new Map(), fls = lns.length ? await S.get(lns.map(ln => "flag:" + ln)) : new Map();
+      return R(200, { players: list.map(([ln, v]) => { const bn = bans.get("ban:" + ln); const fl = fls.get("flag:" + ln); return Object.assign({}, v, { fl: fl ? fl.why : [], dv: dvs.get("dv:" + ln) || "", bn: bn && !(bn.ac && !bn.v) && !(bn.d && Date.now() >= bn.ts + bn.d) ? (bn.ac ? 2 : bn.ob ? 3 : 1) : 0 }); }) });
     }
     if (p === "/api/signup" || p === "/api/login") {
       if (this.limited(ip)) return R(429, { error: "Too many tries. Wait a minute." });
