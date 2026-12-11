@@ -32,7 +32,7 @@ export default {
     const url = new URL(req.url), p = url.pathname;
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     try {
-      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 10, cf: 1, ann: 1, fr: 1, pk: 1, rn: 1, ac: 1, lb: 1, lbs: 1, acl: 1, sb: 1, br: 1, lobby: ok }); }
+      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 11, cf: 1, ann: 1, fr: 1, pk: 1, rn: 1, ac: 1, lb: 1, lbs: 1, acl: 1, sb: 1, br: 1, pku2: 1, lobby: ok }); }
       if (p === "/ws") {
         const r = url.searchParams.get("r") || "";
         if (!PEER_RE.test(r) || req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
@@ -527,7 +527,7 @@ export class Accounts extends DurableObject {
       const lv = b.lv || {}, n = String(lv.n || "").replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, 24) || "My level";
       const m = Array.isArray(lv.m) ? lv.m.slice(0, 40).map(r => String(r).slice(0, 150)) : [];
       const ult = !!lv.u;
-      if (m.length < 3 || m.some(r => !(ult ? /^[.#=~J><^vLSCGMVBTRXDKEFZ]*$/ : /^[.#=~J><^vLSCGMV]*$/).test(r))) return R(400, { error: "That level has something wrong in it." });
+      if (m.length < 3 || m.some(r => !(ult ? /^[.#=~J><^vLSCGMVBTRXDKEFZUOWHYNQAP]*$/ : /^[.#=~J><^vLSCGMV]*$/).test(r))) return R(400, { error: "That level has something wrong in it." });
       const all = m.join(""); if ((all.match(/S/g) || []).length !== 1 || !all.includes("G")) return R(400, { error: "A level needs one start (S) and a goal (G)." });
       let L = await idx(); const mine = L.filter(x => x.byl === me);
       const pp = await S.get("p:" + me);
