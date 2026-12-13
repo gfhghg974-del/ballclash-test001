@@ -6,6 +6,9 @@
   "main": "src/index.js",
   "compatibility_date": "2025-09-01",
   "observability": { "enabled": true },
+  // The game itself: anything in ./public is served as the website (index.html = the game).
+  // Online play (/api, /ws, /ping...) still goes to src/index.js, because those paths are not files in ./public.
+  "assets": { "directory": "./public/" },
   "durable_objects": {
     "bindings": [
       { "name": "ROOM", "class_name": "Room" },

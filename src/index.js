@@ -32,7 +32,7 @@ export default {
     const url = new URL(req.url), p = url.pathname;
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     try {
-      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 11, cf: 1, ann: 1, fr: 1, pk: 1, rn: 1, ac: 1, lb: 1, lbs: 1, acl: 1, sb: 1, br: 1, pku2: 1, lobby: ok }); }
+      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 12, web: 1, cf: 1, ann: 1, fr: 1, pk: 1, rn: 1, ac: 1, lb: 1, lbs: 1, acl: 1, sb: 1, br: 1, pku2: 1, lobby: ok }); }
       if (p === "/ws") {
         const r = url.searchParams.get("r") || "";
         if (!PEER_RE.test(r) || req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
