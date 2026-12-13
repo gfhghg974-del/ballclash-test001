@@ -14,6 +14,8 @@
  *   /api/fr/*, /api/dm/*   friends: requests, list, private messages (pushed live over /fchat)
  *   /fchat            a player's own live line for friend messages (no public chat on it)
  *   /api/pk/*         Parkour: publish, list, play and like levels made in the level editor
+ *   /bfw?s=<sea>&n=<n>  Ball Fruit official servers: one Durable Object per world, no player has to host
+ *   /api/bfw?s=<sea>  how many players are on each official Ball Fruit server
  */
 import { DurableObject } from "cloudflare:workers";
 
@@ -32,7 +34,7 @@ export default {
     const url = new URL(req.url), p = url.pathname;
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     try {
-      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 12, web: 1, cf: 1, ann: 1, fr: 1, pk: 1, rn: 1, ac: 1, lb: 1, lbs: 1, acl: 1, sb: 1, br: 1, pku2: 1, lobby: ok }); }
+      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 12, web: 1, cf: 1, ann: 1, fr: 1, pk: 1, rn: 1, ac: 1, lb: 1, lbs: 1, acl: 1, sb: 1, br: 1, pku2: 1, bfw: 1, lobby: ok }); }
       if (p === "/ws") {
         const r = url.searchParams.get("r") || "";
         if (!PEER_RE.test(r) || req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
@@ -45,6 +47,16 @@ export default {
       if (p === "/fchat") {
         if (req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
         return await stub(env.CHAT, "friends").fetch(req);
+      }
+      if (p === "/bfw") {
+        const s = +url.searchParams.get("s"), n = +url.searchParams.get("n");
+        if (!(s === 1 || s === 2) || !(n >= 1 && n <= BFW_N) || req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
+        return await stub(env.BFW, "bfw-" + s + "-" + n).fetch(req);
+      }
+      if (p === "/api/bfw") {
+        const s = +url.searchParams.get("s") === 2 ? 2 : 1, out = [];
+        for (let n = 1; n <= BFW_N; n++) { let c = 0; try { c = await stub(env.BFW, "bfw-" + s + "-" + n).count(); } catch (e) {} out.push({ n, c, mx: BFW_MAX }); }
+        return json({ s, servers: out });
       }
       if (p === "/api/rooms") return json({ rooms: await stub(env.LOBBY, "lobby").list() });
       if (p.startsWith("/api/")) {
@@ -655,4 +667,47 @@ export class Accounts extends DurableObject {
     }
     return R(404, { error: "Not found" });
   }
+}
+
+/* ---------------- Ball Fruit official servers ----------------
+ * One Durable Object per world (sea + server number). Players send their own state a few times a second;
+ * the server passes each message on to everyone else in that world, so no player has to be the host. */
+const BFW_N = 4, BFW_MAX = 20, BFW_ID = /^p[a-z0-9]{4,12}$/;
+export class BFWorld extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
+  }
+  async count() { return this.ctx.getWebSockets().length; }
+  async fetch(req) {
+    const pair = new WebSocketPair();
+    this.ctx.acceptWebSocket(pair[1]);
+    if (this.ctx.getWebSockets().length > BFW_MAX) {
+      try { pair[1].send(JSON.stringify({ t: "full" })); pair[1].close(1000, "full"); } catch (e) {}
+    } else {
+      pair[1].serializeAttachment({ id: "", t: 0, n: 0 });
+      try { pair[1].send(JSON.stringify({ t: "hi", c: this.ctx.getWebSockets().length, mx: BFW_MAX })); } catch (e) {}
+    }
+    return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+  async webSocketMessage(ws, raw) {
+    if (typeof raw !== "string" || raw.length > 3000) return;
+    const a = ws.deserializeAttachment() || { id: "", t: 0, n: 0 }, now = Date.now();
+    // flood protection: at most 30 messages per 2 seconds from one player
+    if (now - a.t > 2000) { a.t = now; a.n = 0; }
+    if (++a.n > 30) { ws.serializeAttachment(a); return; }
+    let m; try { m = JSON.parse(raw); } catch (e) { return; }
+    if (!m || typeof m !== "object" || !["st", "fx", "say", "treq"].includes(m.t)) { ws.serializeAttachment(a); return; }
+    const id = m.t === "st" ? m.id : m.from;
+    if (typeof id !== "string" || !BFW_ID.test(id)) { ws.serializeAttachment(a); return; }
+    if (!a.id) a.id = id; else if (a.id !== id) { ws.serializeAttachment(a); return; } // nobody can speak as someone else
+    ws.serializeAttachment(a);
+    for (const o of this.ctx.getWebSockets()) if (o !== ws) { try { o.send(raw); } catch (e) {} }
+  }
+  bye(ws) {
+    const a = ws.deserializeAttachment() || {};
+    if (a.id) { const raw = JSON.stringify({ t: "bye", id: a.id }); for (const o of this.ctx.getWebSockets()) if (o !== ws) { try { o.send(raw); } catch (e) {} } }
+  }
+  async webSocketClose(ws, code) { this.bye(ws); try { ws.close(code === 1005 ? 1000 : code, "bye"); } catch (e) {} }
+  async webSocketError(ws) { this.bye(ws); }
 }

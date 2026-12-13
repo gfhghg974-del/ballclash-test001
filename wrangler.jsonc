@@ -14,10 +14,12 @@
       { "name": "ROOM", "class_name": "Room" },
       { "name": "LOBBY", "class_name": "Lobby" },
       { "name": "CHAT", "class_name": "Chat" },
-      { "name": "ACC", "class_name": "Accounts" }
+      { "name": "ACC", "class_name": "Accounts" },
+      { "name": "BFW", "class_name": "BFWorld" }
     ]
   },
   "migrations": [
-    { "tag": "v1", "new_sqlite_classes": ["Room", "Lobby", "Chat", "Accounts"] }
+    { "tag": "v1", "new_sqlite_classes": ["Room", "Lobby", "Chat", "Accounts"] },
+    { "tag": "v2", "new_sqlite_classes": ["BFWorld"] }
   ]
 }
