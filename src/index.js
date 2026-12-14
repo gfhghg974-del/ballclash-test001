@@ -12,6 +12,7 @@
  *   /api/ann          admins send an announcement to every player (checked against the admin password)
  *   /api/anns         recent announcements, for players who are not connected to global chat
  *   /api/fr/*, /api/dm/*   friends: requests, list, private messages (pushed live over /fchat)
+ *   /api/gc/*         group chats;  /api/cp/*  chat pictures;  /api/img/get  pictures sent in chats
  *   /fchat            a player's own live line for friend messages (no public chat on it)
  *   /api/pk/*         Parkour: publish, list, play and like levels made in the level editor
  *   /bfw?s=<sea>&n=<n>  Ball Fruit official servers: one Durable Object per world, no player has to host
@@ -234,7 +235,16 @@ async function sigOk(msg, sig) {
   try { if (typeof sig !== "string" || sig.length > 200) return false; BAN_KEY = BAN_KEY || await crypto.subtle.importKey("jwk", BAN_PUB, { name: "ECDSA", namedCurve: "P-256" }, false, ["verify"]); return await crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, BAN_KEY, b64u(sig), enc.encode(msg)); } catch { return false; }
 }
 const AC_BAN = 3 * 864e5;
+// Y16: coin/ability bans from before this date were often caused by admin tools or the event shop, so they are lifted
+const AC_AMN16 = Date.UTC(2026, 11, 15);
+// where legit coins and abilities came from (the game reports these; only trusted when the game files are unchanged)
+const AC_LGW = ["admin", "event", "trade", "code", "import", "packs", "play", "market", "secret", "game", "click"];
 const validName = u => typeof u === "string" && /^[A-Za-z0-9_]{3,16}$/.test(u);
+/* a picture sent in chat (the game shrinks it first). Only real image data is kept. */
+const cleanImg = (s, max) => typeof s === "string" && s.length <= max && /^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/.test(s) ? s : "";
+const cleanTxt = (s, n) => String(s || "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, n);
+const newId = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const CHAT_KEEP = 300, IMG_MAX = 230000;
 const validPw = p => typeof p === "string" && p.length >= 4 && p.length <= 100;
 /* the public part of an account: what other players see when they search */
 const ADMIN_HASH = "a5f587e017dadec323304e169cc907528419da5612ced3bd5ba7d88cf256626d";
@@ -245,7 +255,7 @@ function pubProf(u) {
   const cfg = { color: /^#[0-9a-fA-F]{6}$/.test(c.color) ? c.color : "#9aa0b5" };
   for (const k of ["face", "hat", "ext", "pat", "nb"]) cfg[k] = Math.max(0, Math.min(200, c[k] | 0));
   const ig = String(c.name || "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 16);
-  return { name: u.name, ig, t: TITLES.includes(pr.t) ? pr.t : "noob", d: String(pr.d || "").slice(0, 150), cfg };
+  return { name: u.name, ig, t: TITLES.includes(pr.t) ? pr.t : "noob", d: String(pr.d || "").slice(0, 150), bg: Math.max(0, Math.min(60, pr.bg | 0)), cfg };
 }
 /* keys for one account's public profile: p:<account> and n:<in-game name>:<account> (so both names can be searched) */
 function profKeys(ln, u) {
@@ -328,7 +338,7 @@ export class Accounts extends DurableObject {
     if (!x) return null;
     if (x.d && Date.now() >= x.ts + x.d) { await S.delete("ban:" + ln); return null; }
     // amnesty: anti-cheat bans made before X99 were far too strict, so they are lifted
-    if (x.ac && !x.v) { await S.delete("ban:" + ln); await S.delete("inv:" + ln); return null; }
+    if ((x.ac && !x.v) || (x.ac && (x.why === "coins" || x.why === "abilities") && x.ts < AC_AMN16)) { await S.delete("ban:" + ln); await S.delete("inv:" + ln); return null; }
     return x;
   }
   async me(b, auth) { const bm = /^Bearer (\w{20,80})$/.exec(auth || ""); return this.who(bm ? Object.assign({}, b, { tok: bm[1] }) : b); }
@@ -347,22 +357,29 @@ export class Accounts extends DurableObject {
       // amnesty: anti-cheat bans from before X99 were too strict, so they are lifted
       if (ban) return R(200, { ban });
       const adm = b.adm && typeof b.adm === "object" && Math.abs(now - (+b.adm.ts || 0)) < 6e5 && await sigOk("acadm|" + me + "|" + b.adm.ts, b.adm.sig);
+      let fpOk = false;
       if (!adm) {
-        const fpOk = typeof b.fh === "string" && /^[0-9a-f]{64}$/.test(b.fh) && await sigOk("fp|" + b.fh, b.fs);
+        fpOk = typeof b.fh === "string" && /^[0-9a-f]{64}$/.test(b.fh) && await sigOk("fp|" + b.fh, b.fs);
         if (!fpOk) await this.acFlag(me, "fp");
       }
+      // coins and abilities the (unchanged) game says came from admin tools, event shops, trades, codes, packs...
+      const lg = fpOk && b.lg && typeof b.lg === "object" ? b.lg : null;
+      const lgC = lg ? Math.max(0, Math.min(1e12, +lg.c || 0)) : 0;
+      const lgO = new Set(lg && Array.isArray(lg.o) ? lg.o.filter(x => typeof x === "string" && x.length <= 40).slice(0, 3000) : []);
+      const lgW = lg && Array.isArray(lg.w) ? lg.w.filter(x => AC_LGW.includes(x)) : [];
       const o = Array.isArray(b.o) ? [...new Set(b.o.filter(x => typeof x === "string" && x.length <= 40))].slice(0, 3000) : [];
       const c = Math.max(0, Math.min(1e12, +b.c || 0));
       const prev = await S.get("inv:" + me);
       if (prev && !adm) {
         const dt = Math.max(0, Math.min(3600, (now - prev.t) / 1000)), earn = 30000 + dt * 60, had = new Set(prev.o || []);
-        const added = o.filter(x => !had.has(x)).length, extra = added - 25;
+        const added = o.filter(x => !had.has(x) && !lgO.has(x)).length, extra = added - 25, cj = c - lgC - prev.c;
         let bad = "";
-        if (c - prev.c > 1e9) bad = "coins";
-        else if (added >= 175 && c >= prev.c) bad = "abilities";
+        if (cj > 1e9) bad = "coins";
+        else if (added >= 175 && c - lgC >= prev.c) bad = "abilities";
         if (bad) { await S.put("inv:" + me, { c, o, t: now, adm: 0 }); return R(200, { ban: await this.acBan(me, bad) }); }
-        if (c - prev.c > 12e6 + earn) await this.acFlag(me, "coins");
-        else if (extra > 0 && prev.c + earn - c < extra * 300) await this.acFlag(me, "abilities");
+        if (cj > 12e6 + earn) await this.acFlag(me, "coins");
+        else if (extra > 0 && prev.c + lgC + earn - c < extra * 300) await this.acFlag(me, "abilities");
+        if (lgW.includes("admin")) await this.acFlag(me, "admin");
       }
       await S.put("inv:" + me, { c, o, t: now, adm: adm ? 1 : 0 });
       return R(200, { ok: 1 });
@@ -400,6 +417,73 @@ export class Accounts extends DurableObject {
     }
     return R(404, { error: "Not found" });
   }
+  /* group chats: up to 30 people, started by a player with some of their friends. Anyone in it can add their own friends. */
+  async groups(p, b, me, F, card) {
+    const S = this.ctx.storage, R = (status, body) => ({ status, body }), push = [];
+    F.gc = F.gc || []; F.gun = F.gun || {};
+    const sys = t => ({ id: newId(), f: "", sys: 1, m: t, ts: Date.now() });
+    if (p === "/api/gc/list") {
+      const m = F.gc.length ? await S.get(F.gc.map(x => "g:" + x)) : new Map();
+      return R(200, { list: F.gc.map(x => m.get("g:" + x)).filter(Boolean).map(g => ({ id: g.id, n: g.n, pic: g.pic || "", mem: g.mem.length, own: g.own, un: F.gun[g.id] | 0, ts: g.ts })) });
+    }
+    if (p === "/api/gc/new") {
+      if (F.gc.length >= 30) return R(400, { error: "You are in 30 group chats already." });
+      const n = cleanTxt(b.n, 30) || "Group chat", mem = [me];
+      for (const x of (Array.isArray(b.mem) ? b.mem : []).slice(0, 29)) { const l = String(x).toLowerCase(); if (validName(l) && F.fr.includes(l) && !mem.includes(l)) mem.push(l); }
+      if (mem.length < 2) return R(400, { error: "Pick at least one friend." });
+      const id = "g" + newId(), g = { id, n, own: me, mem, ts: Date.now(), pic: "" }, puts = { ["g:" + id]: g, ["gm:" + id]: [sys("@" + me + " made the group")] };
+      F.gc.push(id); puts["f:" + me] = F;
+      for (const x of mem) if (x !== me) { const H = await this.fget(x); H.gc = (H.gc || []).filter(y => y !== id).concat(id); puts["f:" + x] = H; push.push([x, { t: "gc", k: "add", g: id, n, by: me }]); }
+      await S.put(puts); return R(200, { ok: 1, g, push });
+    }
+    const gid = String(b.g || ""), g = /^g[a-z0-9]{6,24}$/.test(gid) ? await S.get("g:" + gid) : null;
+    if (!g || !g.mem.includes(me)) { if (F.gc.includes(gid)) { F.gc = F.gc.filter(x => x !== gid); await S.put("f:" + me, F); } return R(404, { error: "That group chat is gone." }); }
+    const key = "gm:" + gid, others = g.mem.filter(x => x !== me);
+    const tell = (msg) => { for (const x of others) push.push([x, msg]); };
+    if (p === "/api/gc/get") {
+      if (F.gun[gid]) { delete F.gun[gid]; await S.put("f:" + me, F); }
+      return R(200, { g: Object.assign({}, g, { cards: await Promise.all(g.mem.map(card)) }), list: ((await S.get(key)) || []).slice(-CHAT_KEEP) });
+    }
+    if (p === "/api/gc/send") {
+      const m = cleanTxt(b.m, 300), img = cleanImg(b.img, IMG_MAX);
+      if (b.img && !img) return R(400, { error: "That picture is too big or not a picture." });
+      if (!m && !img) return R(400, { error: "Type a message." });
+      const pp = await S.get("p:" + me), msg = { id: newId(), f: me, fu: pp ? pp.name : me, fi: pp ? pp.ig : "", g: gid, m, ts: Date.now() }, puts = {};
+      if (img) { msg.img = newId(); puts["im:" + msg.img] = { d: img, g: gid }; }
+      puts[key] = ((await S.get(key)) || []).concat(msg).slice(-CHAT_KEEP);
+      for (const x of others) { const H = await this.fget(x); H.gun = H.gun || {}; H.gun[gid] = Math.min(99, (H.gun[gid] | 0) + 1); puts["f:" + x] = H; }
+      await S.put(puts); tell(Object.assign({ t: "gm", gn: g.n }, msg)); return R(200, { ok: 1, msg, push });
+    }
+    if (p === "/api/gc/add") {
+      const x = String(b.to || "").toLowerCase();
+      if (!validName(x) || !F.fr.includes(x)) return R(400, { error: "You can only add your friends." });
+      if (g.mem.includes(x)) return R(200, { ok: 1 });
+      if (g.mem.length >= 30) return R(400, { error: "A group chat can have 30 people." });
+      const H = await this.fget(x); H.gc = H.gc || []; if (H.gc.length >= 30) return R(400, { error: "That player is in 30 group chats already." });
+      g.mem.push(x); H.gc.push(gid); const list = ((await S.get(key)) || []).concat(sys("@" + me + " added @" + x)).slice(-CHAT_KEEP);
+      await S.put({ ["g:" + gid]: g, ["f:" + x]: H, [key]: list }); push.push([x, { t: "gc", k: "add", g: gid, n: g.n, by: me }]); tell({ t: "gc", k: "upd", g: gid });
+      return R(200, { ok: 1, push });
+    }
+    if (p === "/api/gc/leave" || p === "/api/gc/kick") {
+      const x = p === "/api/gc/leave" ? me : String(b.to || "").toLowerCase();
+      if (x !== me && g.own !== me) return R(403, { error: "Only the group owner can remove people." });
+      if (!g.mem.includes(x)) return R(200, { ok: 1 });
+      g.mem = g.mem.filter(y => y !== x); const H = x === me ? F : await this.fget(x); H.gc = (H.gc || []).filter(y => y !== gid); if (H.gun) delete H.gun[gid];
+      if (!g.mem.length) { await S.delete(["g:" + gid, key]); await S.put("f:" + x, H); return R(200, { ok: 1 }); }
+      if (g.own === x) g.own = g.mem[0];
+      const list = ((await S.get(key)) || []).concat(sys(x === me ? "@" + me + " left" : "@" + me + " removed @" + x)).slice(-CHAT_KEEP);
+      await S.put({ ["g:" + gid]: g, ["f:" + x]: H, [key]: list });
+      for (const y of g.mem) if (y !== me) push.push([y, { t: "gc", k: "upd", g: gid }]); if (x !== me) push.push([x, { t: "gc", k: "rm", g: gid }]);
+      return R(200, { ok: 1, push });
+    }
+    if (p === "/api/gc/edit") {
+      if (g.own !== me) return R(403, { error: "Only the group owner can change the name or picture." });
+      if (b.n != null) g.n = cleanTxt(b.n, 30) || g.n;
+      if (b.pic !== undefined) { const pic = cleanImg(b.pic, 40000); if (b.pic && !pic) return R(400, { error: "That picture is too big." }); g.pic = pic; }
+      await S.put("g:" + gid, g); tell({ t: "gc", k: "upd", g: gid }); return R(200, { ok: 1, g, push });
+    }
+    return R(404, { error: "Not found" });
+  }
   async fget(ln) { const f = await this.ctx.storage.get("f:" + ln); return Object.assign({ fr: [], in: [], out: [], un: {} }, f || {}); }
   async exists(ln) { return !!(await this.ctx.storage.get("p:" + ln)); }
   async friends(p, b, auth, ip) {
@@ -412,8 +496,32 @@ export class Accounts extends DurableObject {
     const card = async ln => { const pp = await S.get("p:" + ln); return { ln, u: pp ? pp.name : ln, ig: pp ? pp.ig : "", t: pp ? pp.t : "noob", cfg: pp ? pp.cfg : null }; };
     const F = await this.fget(me);
     if (p === "/api/fr/get") {
-      return R(200, { me, fr: await Promise.all(F.fr.map(card)), in: await Promise.all(F.in.map(card)), out: F.out.slice(), un: F.un });
+      return R(200, { me, fr: await Promise.all(F.fr.map(card)), in: await Promise.all(F.in.map(card)), out: F.out.slice(), un: F.un, gun: F.gun || {}, gc: (F.gc || []).length });
     }
+    // chat pictures: a small picture each player can pick for chats
+    if (p === "/api/cp/set") {
+      const img = cleanImg(b.img, 40000);
+      if (b.img && !img) return R(400, { error: "That picture is too big." });
+      if (img) await S.put("cp:" + me, img); else await S.delete("cp:" + me);
+      return R(200, { ok: 1 });
+    }
+    if (p === "/api/cp/get") {
+      const L = [...new Set((Array.isArray(b.ls) ? b.ls : []).map(x => String(x).toLowerCase()).filter(validName))].slice(0, 60);
+      const m = L.length ? await S.get(L.map(x => "cp:" + x)) : new Map(), pics = {};
+      for (const [k, v] of m) if (v) pics[k.slice(3)] = v;
+      return R(200, { pics });
+    }
+    // pictures sent in chats are kept once and fetched by id, only by the people in that chat
+    if (p === "/api/img/get") {
+      const id = String(b.id || "");
+      if (!/^[a-z0-9]{6,24}$/.test(id)) return R(400, { error: "Bad picture." });
+      const x = await S.get("im:" + id);
+      if (!x) return R(404, { error: "That picture is gone." });
+      if (x.g) { const g = await S.get("g:" + x.g); if (!g || !g.mem.includes(me)) return R(403, { error: "That is not your chat." }); }
+      else if (!(x.who || []).includes(me)) return R(403, { error: "That is not your chat." });
+      return R(200, { img: x.d });
+    }
+    if (p.startsWith("/api/gc/")) return this.groups(p, b, me, F, card);
     if (!validName(other) || other === me) return R(400, { error: "Pick a player." });
     const G = await this.fget(other), push = [];
     const save = async () => { await S.put({ ["f:" + me]: F, ["f:" + other]: G }); };
@@ -440,19 +548,23 @@ export class Accounts extends DurableObject {
     const key = "dm:" + [me, other].sort().join(":");
     if (p === "/api/dm/get") {
       if (F.un[other]) { delete F.un[other]; await S.put("f:" + me, F); }
-      return R(200, { list: ((await S.get(key)) || []).slice(-60) });
+      return R(200, { list: ((await S.get(key)) || []).slice(-CHAT_KEEP) });
     }
     if (p === "/api/dm/send") {
       if (!F.fr.includes(other)) return R(403, { error: "You can only message friends." });
       const m = String(b.m || "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 300);
       let inv = null;
       if (b.inv && typeof b.inv === "object" && /^(room|dc)$/.test(b.inv.k) && /^[A-Z]{5}$/.test(b.inv.code)) inv = { k: b.inv.k, code: b.inv.code };
-      if (!m && !inv) return R(400, { error: "Type a message." });
+      const img = cleanImg(b.img, IMG_MAX);
+      if (b.img && !img) return R(400, { error: "That picture is too big or not a picture." });
+      if (!m && !inv && !img) return R(400, { error: "Type a message." });
       const pp = await S.get("p:" + me);
-      const msg = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), f: me, fu: pp ? pp.name : me, fi: pp ? pp.ig : "", to: other, m, inv, ts: Date.now() };
-      const list = ((await S.get(key)) || []).concat(msg).slice(-60);
+      const msg = { id: newId(), f: me, fu: pp ? pp.name : me, fi: pp ? pp.ig : "", to: other, m, inv, ts: Date.now() };
+      const puts = {};
+      if (img) { msg.img = newId(); puts["im:" + msg.img] = { d: img, who: [me, other] }; }
+      const list = ((await S.get(key)) || []).concat(msg).slice(-CHAT_KEEP);
       G.un[me] = Math.min(99, (G.un[me] || 0) + 1);
-      await S.put({ [key]: list, ["f:" + other]: G });
+      await S.put(Object.assign(puts, { [key]: list, ["f:" + other]: G }));
       push.push([other, Object.assign({ t: "dm" }, msg)]);
       return R(200, { ok: 1, msg, push });
     }
@@ -565,7 +677,7 @@ export class Accounts extends DurableObject {
   }
   async api(p, b, auth, ip) {
     const S = this.ctx.storage, R = (status, body) => ({ status, body });
-    if (p.startsWith("/api/fr/") || p.startsWith("/api/dm/")) { if (p !== "/api/fr/get" && p !== "/api/dm/get" && await this.banOf(await this.me(b, auth))) return R(403, { error: "You are banned." }); return this.friends(p, b, auth, ip); }
+    if (p.startsWith("/api/fr/") || p.startsWith("/api/dm/") || p.startsWith("/api/gc/") || p.startsWith("/api/cp/") || p === "/api/img/get") { if (!/\/(get|list)$/.test(p) && await this.banOf(await this.me(b, auth))) return R(403, { error: "You are banned." }); return this.friends(p, b, auth, ip); }
     if (p.startsWith("/api/ac/")) return this.anticheat(p, b, auth, ip);
     if (p.startsWith("/api/pk/")) { if (p === "/api/pk/pub" && await this.banOf(await this.me(b, auth))) return R(403, { error: "You are banned." }); return this.parkour(p, b, auth, ip); }
     if (p === "/api/rename") {
@@ -591,7 +703,7 @@ export class Accounts extends DurableObject {
       const kh = hex(await crypto.subtle.digest("SHA-256", enc.encode("bcpub|" + b.k)));
       const old = await S.get("k:" + ln);
       if (old && old !== kh) return R(403, { error: "That profile belongs to someone else" });
-      const u = { name: b.u, save: { prof: { t: b.t, d: typeof b.d === "string" ? b.d : "" } }, cfg: Object.assign({}, b.cfg && typeof b.cfg === "object" ? b.cfg : {}, { name: typeof b.ig === "string" ? b.ig : "" }) };
+      const u = { name: b.u, save: { prof: { t: b.t, d: typeof b.d === "string" ? b.d : "", bg: b.bg | 0 } }, cfg: Object.assign({}, b.cfg && typeof b.cfg === "object" ? b.cfg : {}, { name: typeof b.ig === "string" ? b.ig : "" }) };
       const prev = await S.get("p:" + ln), pp = pubProf(u);
       if (prev && prev.ig && prev.ig.toLowerCase() !== pp.ig.toLowerCase()) await S.delete("n:" + prev.ig.toLowerCase() + ":" + ln);
       const put = { ...profKeys(ln, u), ["k:" + ln]: kh };
