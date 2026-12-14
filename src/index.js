@@ -712,6 +712,33 @@ export class Accounts extends DurableObject {
       const ban = await this.banOf(ln);
       return R(200, ban ? { ok: true, ban } : { ok: true });
     }
+    if (p === "/api/art/list" || p === "/api/art/get" || p === "/api/art/add" || p === "/api/art/del") {
+      // Y18: animations and special effects made by admins in the Art Studio; any player can buy them
+      const ix = (await S.get("artix")) || [];
+      if (p === "/api/art/list") { if (this.limited("al" + ip, 60)) return R(429, { error: "Slow down" }); const th = ix.length ? await S.get(ix.map(x => "artth:" + x.id)) : new Map(); return R(200, { list: ix.map(x => Object.assign({}, x, { th: th.get("artth:" + x.id) || "" })) }); }
+      if (p === "/api/art/get") {
+        if (this.limited("ag" + ip, 120)) return R(429, { error: "Slow down" });
+        const id = String(b.id || ""); if (!/^[a-z0-9]{4,20}$/.test(id)) return R(400, { error: "Bad id" });
+        const a = await S.get("art:" + id); return a ? R(200, { a }) : R(404, { error: "Not found" });
+      }
+      if (this.limited("aa" + ip, 20)) return R(429, { error: "Too many changes. Wait a minute." });
+      if (typeof b.pw !== "string" || b.pw.length > 200) return R(403, { error: "Admins only" });
+      const h = hex(await crypto.subtle.digest("SHA-256", enc.encode("ballclash|" + b.pw)));
+      if (h !== ADMIN_HASH) return R(403, { error: "Admins only" });
+      if (p === "/api/art/del") {
+        const id = String(b.id || ""); await S.delete(["art:" + id, "artth:" + id]); await S.put("artix", ix.filter(x => x.id !== id)); return R(200, { ok: 1 });
+      }
+      const k = b.k === "fx" ? "fx" : "anim";
+      const fr = Array.isArray(b.fr) ? b.fr.slice(0, 8).map(x => cleanImg(x, 12000)).filter(Boolean) : [];
+      if (!fr.length) return R(400, { error: "Draw at least one frame" });
+      if (ix.length >= 60) return R(400, { error: "The shop is full (60). Remove something first." });
+      const id = newId();
+      const a = { id, k, n: cleanTxt(b.n, 24) || (k === "fx" ? "Effect" : "Animation"), p: Math.max(0, Math.min(1e6, b.p | 0)), fps: Math.max(1, Math.min(24, b.fps | 0 || 8)), fr, ts: Date.now() };
+      await S.put({ ["art:" + id]: a, ["artth:" + id]: fr[0] });
+      ix.push({ id, k, n: a.n, p: a.p });
+      await S.put("artix", ix);
+      return R(200, { ok: 1, id });
+    }
     if (p === "/api/ann") {
       // admins only: the password is checked the same way the game checks it
       if (this.limited("a" + ip, 10)) return R(429, { error: "Too many announcements. Wait a minute." });
