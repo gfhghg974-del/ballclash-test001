@@ -236,7 +236,7 @@ async function sigOk(msg, sig) {
 }
 const AC_BAN = 3 * 864e5;
 // Y16: coin/ability bans from before this date were often caused by admin tools or the event shop, so they are lifted
-const AC_AMN16 = Date.UTC(2026, 11, 15);
+const AC_AMN16 = Date.UTC(2026, 11, 16, 12); // Y19: coin/ability bans before this (e.g. after a power loss) are lifted
 // where legit coins and abilities came from (the game reports these; only trusted when the game files are unchanged)
 const AC_LGW = ["admin", "event", "trade", "code", "import", "packs", "play", "market", "secret", "game", "click"];
 const validName = u => typeof u === "string" && /^[A-Za-z0-9_]{3,16}$/.test(u);
@@ -356,7 +356,9 @@ export class Accounts extends DurableObject {
       let ban = await this.banOf(me);
       // amnesty: anti-cheat bans from before X99 were too strict, so they are lifted
       if (ban) return R(200, { ban });
-      const adm = b.adm && typeof b.adm === "object" && Math.abs(now - (+b.adm.ts || 0)) < 6e5 && await sigOk("acadm|" + me + "|" + b.adm.ts, b.adm.sig);
+      let adm = b.adm && typeof b.adm === "object" && Math.abs(now - (+b.adm.ts || 0)) < 6e5 && await sigOk("acadm|" + me + "|" + b.adm.ts, b.adm.sig);
+      // Y19: an admin signed in with the admin password is never banned for coins or abilities (admin tools), only flagged so others can see it
+      if (!adm && typeof b.ap === "string" && b.ap.length > 0 && b.ap.length < 200 && hex(await crypto.subtle.digest("SHA-256", enc.encode("ballclash|" + b.ap))) === ADMIN_HASH) { adm = true; await this.acFlag(me, "admin"); }
       let fpOk = false;
       if (!adm) {
         fpOk = typeof b.fh === "string" && /^[0-9a-f]{64}$/.test(b.fh) && await sigOk("fp|" + b.fh, b.fs);
@@ -376,12 +378,19 @@ export class Accounts extends DurableObject {
         let bad = "";
         if (cj > 1e9) bad = "coins";
         else if (added >= 175 && c - lgC >= prev.c) bad = "abilities";
+        if (bad && !(prev.pend && now - prev.pend < 864e5)) {
+          // Y19: never ban on the first odd jump. A crash or power loss can lose the game's list of where coins came from,
+          // so the first one is only flagged for admins; a second odd jump within a day is still banned.
+          await this.acFlag(me, bad);
+          await S.put("inv:" + me, { c, o, t: now, adm: 0, pend: now });
+          return R(200, { ok: 1, warn: 1 });
+        }
         if (bad) { await S.put("inv:" + me, { c, o, t: now, adm: 0 }); return R(200, { ban: await this.acBan(me, bad) }); }
         if (cj > 12e6 + earn) await this.acFlag(me, "coins");
         else if (extra > 0 && prev.c + lgC + earn - c < extra * 300) await this.acFlag(me, "abilities");
         if (lgW.includes("admin")) await this.acFlag(me, "admin");
       }
-      await S.put("inv:" + me, { c, o, t: now, adm: adm ? 1 : 0 });
+      await S.put("inv:" + me, { c, o, t: now, adm: adm ? 1 : 0, pend: prev && prev.pend && now - prev.pend < 864e5 ? prev.pend : 0 });
       return R(200, { ok: 1 });
     }
     if (p === "/api/ac/st") {
@@ -497,6 +506,12 @@ export class Accounts extends DurableObject {
     const F = await this.fget(me);
     if (p === "/api/fr/get") {
       return R(200, { me, fr: await Promise.all(F.fr.map(card)), in: await Promise.all(F.in.map(card)), out: F.out.slice(), un: F.un, gun: F.gun || {}, gc: (F.gc || []).length });
+    }
+    if (p === "/api/emo/set") {
+      const L = (Array.isArray(b.list) ? b.list : []).slice(0, 24).map(x => cleanImg(x, 6000) || "");
+      if (L.some((x, i) => b.list[i] && !x)) return R(400, { error: "An emoji is too big." });
+      if (L.some(Boolean)) await S.put("emo:" + me, L); else await S.delete("emo:" + me);
+      return R(200, { ok: 1 });
     }
     // chat pictures: a small picture each player can pick for chats
     if (p === "/api/cp/set") {
@@ -677,7 +692,7 @@ export class Accounts extends DurableObject {
   }
   async api(p, b, auth, ip) {
     const S = this.ctx.storage, R = (status, body) => ({ status, body });
-    if (p.startsWith("/api/fr/") || p.startsWith("/api/dm/") || p.startsWith("/api/gc/") || p.startsWith("/api/cp/") || p === "/api/img/get") { if (!/\/(get|list)$/.test(p) && await this.banOf(await this.me(b, auth))) return R(403, { error: "You are banned." }); return this.friends(p, b, auth, ip); }
+    if (p.startsWith("/api/fr/") || p.startsWith("/api/dm/") || p.startsWith("/api/gc/") || p.startsWith("/api/cp/") || p === "/api/emo/set" || p === "/api/img/get") { if (!/\/(get|list)$/.test(p) && await this.banOf(await this.me(b, auth))) return R(403, { error: "You are banned." }); return this.friends(p, b, auth, ip); }
     if (p.startsWith("/api/ac/")) return this.anticheat(p, b, auth, ip);
     if (p.startsWith("/api/pk/")) { if (p === "/api/pk/pub" && await this.banOf(await this.me(b, auth))) return R(403, { error: "You are banned." }); return this.parkour(p, b, auth, ip); }
     if (p === "/api/rename") {
@@ -711,6 +726,14 @@ export class Accounts extends DurableObject {
       await S.put(put);
       const ban = await this.banOf(ln);
       return R(200, ban ? { ok: true, ban } : { ok: true });
+    }
+    if (p === "/api/emo/get") {
+      // Y20: emojis players drew in the Art Studio, so everyone in a chat can see them
+      if (this.limited("eg" + ip, 120)) return R(429, { error: "Slow down" });
+      const L = [...new Set((Array.isArray(b.ls) ? b.ls : []).map(x => String(x).toLowerCase()).filter(validName))].slice(0, 40);
+      const m = L.length ? await S.get(L.map(x => "emo:" + x)) : new Map(), emo = {};
+      for (const [k, v] of m) if (Array.isArray(v)) emo[k.slice(4)] = v;
+      return R(200, { emo });
     }
     if (p === "/api/art/list" || p === "/api/art/get" || p === "/api/art/add" || p === "/api/art/del") {
       // Y18: animations and special effects made by admins in the Art Studio; any player can buy them
@@ -830,13 +853,13 @@ export class BFWorld extends DurableObject {
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
   async webSocketMessage(ws, raw) {
-    if (typeof raw !== "string" || raw.length > 3000) return;
+    if (typeof raw !== "string" || raw.length > 6000) return;
     const a = ws.deserializeAttachment() || { id: "", t: 0, n: 0 }, now = Date.now();
     // flood protection: at most 30 messages per 2 seconds from one player
     if (now - a.t > 2000) { a.t = now; a.n = 0; }
-    if (++a.n > 30) { ws.serializeAttachment(a); return; }
+    if (++a.n > 90) { ws.serializeAttachment(a); return; }
     let m; try { m = JSON.parse(raw); } catch (e) { return; }
-    if (!m || typeof m !== "object" || !["st", "fx", "say", "treq"].includes(m.t)) { ws.serializeAttachment(a); return; }
+    if (!m || typeof m !== "object" || !["st", "fx", "say", "treq", "en", "edm", "ekill", "ehit", "php", "pkill", "px"].includes(m.t)) { ws.serializeAttachment(a); return; }
     const id = m.t === "st" ? m.id : m.from;
     if (typeof id !== "string" || !BFW_ID.test(id)) { ws.serializeAttachment(a); return; }
     if (!a.id) a.id = id; else if (a.id !== id) { ws.serializeAttachment(a); return; } // nobody can speak as someone else
