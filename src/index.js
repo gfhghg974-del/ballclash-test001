@@ -17,6 +17,9 @@
  *   /api/pk/*         Parkour: publish, list, play and like levels made in the level editor
  *   /bfw?s=<sea>&n=<n>  Ball Fruit official servers: one Durable Object per world, no player has to host
  *   /api/bfw?s=<sea>  how many players are on each official Ball Fruit server
+ *   /bbw?id=<world>   Ball Blocks 2D worlds (public servers and player SMPs), one Durable Object per world
+ *   /api/smp/*        Ball Blocks SMPs: list, create, edit (owner), pay the owner in Ball Clash coins, collect earnings
+ *   /api/ac/code, /api/ac/look   the game uploads its sync code; admins can look a player up (works when they are offline)
  */
 import { DurableObject } from "cloudflare:workers";
 
@@ -51,13 +54,18 @@ export default {
       }
       if (p === "/bfw") {
         const s = +url.searchParams.get("s"), n = +url.searchParams.get("n");
-        if (!(s === 1 || s === 2) || !(n >= 1 && n <= BFW_N) || req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
+        if (!(s >= 1 && s <= 4 && Math.floor(s) === s) || !(n >= 1 && n <= BFW_N) || req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
         return await stub(env.BFW, "bfw-" + s + "-" + n).fetch(req);
       }
       if (p === "/api/bfw") {
-        const s = +url.searchParams.get("s") === 2 ? 2 : 1, out = [];
+        const s0 = +url.searchParams.get("s"), s = s0 >= 2 && s0 <= 4 ? Math.floor(s0) : 1, out = [];
         for (let n = 1; n <= BFW_N; n++) { let c = 0; try { c = await stub(env.BFW, "bfw-" + s + "-" + n).count(); } catch (e) {} out.push({ n, c, mx: BFW_MAX }); }
         return json({ s, servers: out });
+      }
+      if (p === "/bbw") {
+        const id = String(url.searchParams.get("id") || "");
+        if (!BB_ID.test(id) || req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
+        return await stub(env.BBW, "bb-" + id).fetch(req);
       }
       if (p === "/api/rooms") return json({ rooms: await stub(env.LOBBY, "lobby").list() });
       if (p.startsWith("/api/")) {
@@ -236,7 +244,7 @@ async function sigOk(msg, sig) {
 }
 const AC_BAN = 3 * 864e5;
 // Y16: coin/ability bans from before this date were often caused by admin tools or the event shop, so they are lifted
-const AC_AMN16 = Date.UTC(2026, 11, 15);
+const AC_AMN16 = Date.UTC(2026, 11, 16, 12); // Y19: coin/ability bans before this (e.g. after a power loss) are lifted
 // where legit coins and abilities came from (the game reports these; only trusted when the game files are unchanged)
 const AC_LGW = ["admin", "event", "trade", "code", "import", "packs", "play", "market", "secret", "game", "click"];
 const validName = u => typeof u === "string" && /^[A-Za-z0-9_]{3,16}$/.test(u);
@@ -356,7 +364,9 @@ export class Accounts extends DurableObject {
       let ban = await this.banOf(me);
       // amnesty: anti-cheat bans from before X99 were too strict, so they are lifted
       if (ban) return R(200, { ban });
-      const adm = b.adm && typeof b.adm === "object" && Math.abs(now - (+b.adm.ts || 0)) < 6e5 && await sigOk("acadm|" + me + "|" + b.adm.ts, b.adm.sig);
+      let adm = b.adm && typeof b.adm === "object" && Math.abs(now - (+b.adm.ts || 0)) < 6e5 && await sigOk("acadm|" + me + "|" + b.adm.ts, b.adm.sig);
+      // Y19: an admin signed in with the admin password is never banned for coins or abilities (admin tools), only flagged so others can see it
+      if (!adm && typeof b.ap === "string" && b.ap.length > 0 && b.ap.length < 200 && hex(await crypto.subtle.digest("SHA-256", enc.encode("ballclash|" + b.ap))) === ADMIN_HASH) { adm = true; await this.acFlag(me, "admin"); }
       let fpOk = false;
       if (!adm) {
         fpOk = typeof b.fh === "string" && /^[0-9a-f]{64}$/.test(b.fh) && await sigOk("fp|" + b.fh, b.fs);
@@ -372,17 +382,49 @@ export class Accounts extends DurableObject {
       const prev = await S.get("inv:" + me);
       if (prev && !adm) {
         const dt = Math.max(0, Math.min(3600, (now - prev.t) / 1000)), earn = 30000 + dt * 60, had = new Set(prev.o || []);
-        const added = o.filter(x => !had.has(x) && !lgO.has(x)).length, extra = added - 25, cj = c - lgC - prev.c;
+        const added = o.filter(x => !had.has(x) && !lgO.has(x)).length, extra = added - 25, cj = c - lgC - prev.c - Math.max(0, +prev.cr || 0);
         let bad = "";
         if (cj > 1e9) bad = "coins";
         else if (added >= 175 && c - lgC >= prev.c) bad = "abilities";
+        if (bad && !(prev.pend && now - prev.pend < 864e5)) {
+          // Y19: never ban on the first odd jump. A crash or power loss can lose the game's list of where coins came from,
+          // so the first one is only flagged for admins; a second odd jump within a day is still banned.
+          await this.acFlag(me, bad);
+          await S.put("inv:" + me, { c, o, t: now, adm: 0, pend: now });
+          return R(200, { ok: 1, warn: 1 });
+        }
         if (bad) { await S.put("inv:" + me, { c, o, t: now, adm: 0 }); return R(200, { ban: await this.acBan(me, bad) }); }
         if (cj > 12e6 + earn) await this.acFlag(me, "coins");
         else if (extra > 0 && prev.c + lgC + earn - c < extra * 300) await this.acFlag(me, "abilities");
         if (lgW.includes("admin")) await this.acFlag(me, "admin");
       }
-      await S.put("inv:" + me, { c, o, t: now, adm: adm ? 1 : 0 });
+      await S.put("inv:" + me, { c, o, t: now, adm: adm ? 1 : 0, pend: prev && prev.pend && now - prev.pend < 864e5 ? prev.pend : 0 });
       return R(200, { ok: 1 });
+    }
+    if (p === "/api/ac/code") {
+      // Y23: the game keeps a copy of its sync code here, so admins can check a player when they are offline
+      if (this.limited("q" + ip, 12)) return R(429, { error: "Slow down a little." });
+      const me = await this.me(b, auth);
+      if (!me) return R(401, { error: "Sign in again" });
+      const code = typeof b.code === "string" ? b.code : "";
+      if (!code.startsWith("BC1.") || code.length > 280000) return R(400, { error: "Bad code" });
+      await S.put("sc:" + me, { code, t: now, v: String(b.v || "").slice(0, 12) });
+      return R(200, { ok: 1 });
+    }
+    if (p === "/api/ac/look") {
+      // Y23: admins look a player up: anti-cheat record (sent by every version), the last sync code (Y23+), and the online account save
+      if (this.limited("l" + ip, 40)) return R(429, { error: "Slow down a little." });
+      if (typeof b.ap !== "string" || !b.ap || b.ap.length > 200 || hex(await crypto.subtle.digest("SHA-256", enc.encode("ballclash|" + b.ap))) !== ADMIN_HASH) return R(403, { error: "Admins only" });
+      const q = String(b.u || "").trim().toLowerCase().slice(0, 40); if (!q) return R(400, { error: "Type a name." });
+      const found = new Set(); if (validName(q)) found.add(q);
+      try { const L = await S.list({ prefix: "n:" + q + ":", limit: 10 }); for (const k of L.keys()) found.add(k.slice(("n:" + q + ":").length)); } catch (e) {}
+      const out = [];
+      for (const ln of [...found].slice(0, 8)) {
+        const inv = await S.get("inv:" + ln), sc = await S.get("sc:" + ln), u = await S.get("u:" + ln), pp = await S.get("p:" + ln), ban = await S.get("ban:" + ln), flag = await S.get("flag:" + ln);
+        if (!inv && !sc && !u && !pp) continue;
+        out.push({ ln, name: (u && u.name) || (pp && pp.name) || ln, ig: (pp && pp.ig) || (u && pubProf(u).ig) || "", inv: inv ? { c: inv.c, n: (inv.o || []).length, o: (inv.o || []).slice(0, 3000), t: inv.t } : null, sc: sc || null, acct: u && u.save ? { save: u.save, cfg: u.cfg || null } : null, ban: ban || null, flag: flag || null, dv: (await S.get("dv:" + ln)) || "" });
+      }
+      return R(200, { list: out });
     }
     if (p === "/api/ac/st") {
       // hosts ask this when someone joins their game
@@ -497,6 +539,12 @@ export class Accounts extends DurableObject {
     const F = await this.fget(me);
     if (p === "/api/fr/get") {
       return R(200, { me, fr: await Promise.all(F.fr.map(card)), in: await Promise.all(F.in.map(card)), out: F.out.slice(), un: F.un, gun: F.gun || {}, gc: (F.gc || []).length });
+    }
+    if (p === "/api/emo/set") {
+      const L = (Array.isArray(b.list) ? b.list : []).slice(0, 24).map(x => cleanImg(x, 6000) || "");
+      if (L.some((x, i) => b.list[i] && !x)) return R(400, { error: "An emoji is too big." });
+      if (L.some(Boolean)) await S.put("emo:" + me, L); else await S.delete("emo:" + me);
+      return R(200, { ok: 1 });
     }
     // chat pictures: a small picture each player can pick for chats
     if (p === "/api/cp/set") {
@@ -675,10 +723,86 @@ export class Accounts extends DurableObject {
     }
     return R(404, { error: "Not found" });
   }
+  /* ---------- Y23: Ball Blocks 2D SMPs ---------- */
+  async smpCfg(id) { const m = await this.ctx.storage.get("smp:" + id); return m ? Object.assign({}, m.cfg, { owner: m.owner, id }) : null; }
+  async smpSet(id, ln, cfg) { const m = await this.ctx.storage.get("smp:" + id); if (!m || m.owner !== ln) return false; m.cfg = smpClean(cfg); await this.ctx.storage.put("smp:" + id, m); return true; }
+  async smpCount(id, c) { this.smpC = this.smpC || new Map(); this.smpC.set(id, Math.max(0, c | 0)); }
+  async smp(p, b, auth, ip) {
+    const S = this.ctx.storage, R = (status, body) => ({ status, body }), now = Date.now(), C = this.smpC || (this.smpC = new Map());
+    const pubView = m => ({ id: m.id, name: m.cfg.name, desc: m.cfg.desc, owner: m.on || m.owner, mode: m.cfg.mode, pub: m.cfg.pub, c: C.get(m.id) || 0 });
+    if (p === "/api/smp/list") {
+      if (this.limited("s" + ip, 60)) return R(429, { error: "Slow down a little." });
+      const ids = (await S.get("smpi")) || [], out = [];
+      for (const id of ids) { const m = await S.get("smp:" + id); if (m && m.cfg.pub) out.push(pubView(m)); if (out.length >= 200) break; }
+      out.sort((a, b) => b.c - a.c);
+      return R(200, { list: out, pubC: [1, 2, 3].map(n => C.get("pub" + n) || 0) });
+    }
+    if (p === "/api/smp/get") { const id = String(b.id || "").toLowerCase(); const m = BB_ID.test(id) && await S.get("smp:" + id); if (!m) return R(404, { error: "No SMP with that code." }); return R(200, { smp: pubView(m), cfg: m.cfg }); }
+    const me = await this.me(b, auth);
+    if (!me) return R(401, { error: "Sign in (or publish your profile) first." });
+    if (await this.banOf(me)) return R(403, { error: "You are banned." });
+    if (p === "/api/smp/mine") {
+      const mine = (await S.get("smpo:" + me)) || [], L = [];
+      for (const id of mine) { const m = await S.get("smp:" + id); if (m) L.push(Object.assign(pubView(m), { cfg: m.cfg })); }
+      return R(200, { list: L, earn: (await S.get("smpe:" + me)) || 0 });
+    }
+    if (p === "/api/smp/create") {
+      if (this.limited("sc" + ip, 6)) return R(429, { error: "Slow down a little." });
+      const mine = (await S.get("smpo:" + me)) || [];
+      if (mine.length >= 3) return R(400, { error: "You can have up to 3 SMPs." });
+      let id = ""; for (let i = 0; i < 20 && !id; i++) { const t = Array.from({ length: 6 }, () => "abcdefghjkmnpqrstuvwxyz23456789"[Math.floor(Math.random() * 31)]).join(""); if (!(await S.get("smp:" + t))) id = t; }
+      if (!id) return R(500, { error: "Try again." });
+      const u = await S.get("u:" + me), pp = await S.get("p:" + me);
+      const m = { id, owner: me, on: (u && u.name) || (pp && pp.name) || me, t: now, cfg: smpClean(Object.assign({ name: String(b.name || "") || "My SMP" }, b.cfg || {})) };
+      const ids = (await S.get("smpi")) || []; ids.unshift(id); mine.push(id);
+      await S.put({ ["smp:" + id]: m, smpi: ids.slice(0, 2000), ["smpo:" + me]: mine });
+      return R(200, { smp: pubView(m), cfg: m.cfg });
+    }
+    const id = String(b.id || "").toLowerCase(), m = BB_ID.test(id) && await S.get("smp:" + id);
+    if (p === "/api/smp/claim") {
+      const e = Math.max(0, +(await S.get("smpe:" + me)) || 0); if (!e) return R(200, { coins: 0 });
+      const inv = await S.get("inv:" + me); if (inv) { inv.cr = Math.max(0, +inv.cr || 0) + e; await S.put("inv:" + me, inv); }
+      await S.put("smpe:" + me, 0);
+      return R(200, { coins: e });
+    }
+    if (!m) return R(404, { error: "No SMP with that code." });
+    if (p === "/api/smp/save") {
+      if (m.owner !== me) return R(403, { error: "Only the owner can change this SMP." });
+      m.cfg = smpClean(b.cfg); await S.put("smp:" + id, m);
+      try { await this.env.BBW.get(this.env.BBW.idFromName("bb-" + id)).reload(); } catch (e) {}
+      return R(200, { cfg: m.cfg });
+    }
+    if (p === "/api/smp/del") {
+      if (m.owner !== me) return R(403, { error: "Only the owner can delete this SMP." });
+      const ids = ((await S.get("smpi")) || []).filter(x => x !== id), mine = ((await S.get("smpo:" + me)) || []).filter(x => x !== id);
+      await S.put({ smpi: ids, ["smpo:" + me]: mine }); await S.delete("smp:" + id);
+      try { await this.env.BBW.get(this.env.BBW.idFromName("bb-" + id)).wipe(); } catch (e) {}
+      return R(200, { ok: 1 });
+    }
+    if (p === "/api/smp/pay") {
+      // buying a shop item priced in Ball Clash coins: the coins go to the owner. The server checks the buyer really had them.
+      if (this.limited("sp" + ip, 30)) return R(429, { error: "Slow down a little." });
+      const it = (m.cfg.shop || [])[b.i | 0];
+      if (!it || it.cur !== "bc") return R(400, { error: "That item is not sold for Ball Clash coins." });
+      const price = it.p;
+      if (m.owner === me) return R(200, { ok: 1, it: it.it, n: it.n, free: 1 });
+      const inv = await S.get("inv:" + me);
+      if (!inv || now - inv.t > 2 * 36e5) return R(400, { error: "Play the main game for a moment first (your coins have not been checked yet)." });
+      if (inv.c < price) return R(400, { error: "You do not have enough Ball Clash coins." });
+      const day = Math.floor(now / 864e5), dk = "smpd:" + me + ":" + day, spent = (await S.get(dk)) || 0;
+      if (spent + price > 1000000) return R(400, { error: "You can spend up to 1,000,000 coins a day in SMPs." });
+      inv.c -= price;
+      const ek = "smpe:" + m.owner, e = Math.max(0, +(await S.get(ek)) || 0);
+      await S.put({ ["inv:" + me]: inv, [dk]: spent + price, [ek]: Math.min(1e10, e + price) });
+      return R(200, { ok: 1, it: it.it, n: it.n });
+    }
+    return R(404, { error: "Not found" });
+  }
   async api(p, b, auth, ip) {
     const S = this.ctx.storage, R = (status, body) => ({ status, body });
-    if (p.startsWith("/api/fr/") || p.startsWith("/api/dm/") || p.startsWith("/api/gc/") || p.startsWith("/api/cp/") || p === "/api/img/get") { if (!/\/(get|list)$/.test(p) && await this.banOf(await this.me(b, auth))) return R(403, { error: "You are banned." }); return this.friends(p, b, auth, ip); }
+    if (p.startsWith("/api/fr/") || p.startsWith("/api/dm/") || p.startsWith("/api/gc/") || p.startsWith("/api/cp/") || p === "/api/emo/set" || p === "/api/img/get") { if (!/\/(get|list)$/.test(p) && await this.banOf(await this.me(b, auth))) return R(403, { error: "You are banned." }); return this.friends(p, b, auth, ip); }
     if (p.startsWith("/api/ac/")) return this.anticheat(p, b, auth, ip);
+    if (p.startsWith("/api/smp/")) return this.smp(p, b, auth, ip);
     if (p.startsWith("/api/pk/")) { if (p === "/api/pk/pub" && await this.banOf(await this.me(b, auth))) return R(403, { error: "You are banned." }); return this.parkour(p, b, auth, ip); }
     if (p === "/api/rename") {
       // change an account name (online accounts and device accounts). Friends, chats and levels move with it.
@@ -711,6 +835,14 @@ export class Accounts extends DurableObject {
       await S.put(put);
       const ban = await this.banOf(ln);
       return R(200, ban ? { ok: true, ban } : { ok: true });
+    }
+    if (p === "/api/emo/get") {
+      // Y20: emojis players drew in the Art Studio, so everyone in a chat can see them
+      if (this.limited("eg" + ip, 120)) return R(429, { error: "Slow down" });
+      const L = [...new Set((Array.isArray(b.ls) ? b.ls : []).map(x => String(x).toLowerCase()).filter(validName))].slice(0, 40);
+      const m = L.length ? await S.get(L.map(x => "emo:" + x)) : new Map(), emo = {};
+      for (const [k, v] of m) if (Array.isArray(v)) emo[k.slice(4)] = v;
+      return R(200, { emo });
     }
     if (p === "/api/art/list" || p === "/api/art/get" || p === "/api/art/add" || p === "/api/art/del") {
       // Y18: animations and special effects made by admins in the Art Studio; any player can buy them
@@ -824,29 +956,232 @@ export class BFWorld extends DurableObject {
     if (this.ctx.getWebSockets().length > BFW_MAX) {
       try { pair[1].send(JSON.stringify({ t: "full" })); pair[1].close(1000, "full"); } catch (e) {}
     } else {
-      pair[1].serializeAttachment({ id: "", t: 0, n: 0 });
+      this.seq = (this.seq || 0) + 1; pair[1].serializeAttachment({ id: "", t: 0, n: 0, j: Date.now() * 100 + (this.seq % 100) });
       try { pair[1].send(JSON.stringify({ t: "hi", c: this.ctx.getWebSockets().length, mx: BFW_MAX })); } catch (e) {}
     }
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
   async webSocketMessage(ws, raw) {
-    if (typeof raw !== "string" || raw.length > 3000) return;
+    if (typeof raw !== "string" || raw.length > 16000) return;
     const a = ws.deserializeAttachment() || { id: "", t: 0, n: 0 }, now = Date.now();
     // flood protection: at most 30 messages per 2 seconds from one player
     if (now - a.t > 2000) { a.t = now; a.n = 0; }
-    if (++a.n > 30) { ws.serializeAttachment(a); return; }
+    if (++a.n > 240) { ws.serializeAttachment(a); return; }
     let m; try { m = JSON.parse(raw); } catch (e) { return; }
-    if (!m || typeof m !== "object" || !["st", "fx", "say", "treq"].includes(m.t)) { ws.serializeAttachment(a); return; }
+    if (!m || typeof m !== "object" || !["st", "fx", "say", "treq", "en", "edm", "ekill", "ehit", "php", "pkill", "px", "bt", "prj"].includes(m.t)) { ws.serializeAttachment(a); return; }
     const id = m.t === "st" ? m.id : m.from;
     if (typeof id !== "string" || !BFW_ID.test(id)) { ws.serializeAttachment(a); return; }
-    if (!a.id) a.id = id; else if (a.id !== id) { ws.serializeAttachment(a); return; } // nobody can speak as someone else
+    let fresh = false;
+    if (!a.id) { a.id = id; fresh = true; } else if (a.id !== id) { ws.serializeAttachment(a); return; } // nobody can speak as someone else
     ws.serializeAttachment(a);
     for (const o of this.ctx.getWebSockets()) if (o !== ws) { try { o.send(raw); } catch (e) {} }
+    if (fresh) this.hostCheck(ws);
+  }
+  /* Y23: the server picks the host (the player who joined first). The host runs every enemy and boss of this world for everyone. */
+  hostCheck(newWs, gone) {
+    let best = null, bj = Infinity;
+    for (const o of this.ctx.getWebSockets()) { if (o === gone) continue; const a = o.deserializeAttachment() || {}; if (a.id && (a.j || 0) < bj) { bj = a.j || 0; best = a.id; } }
+    const raw = JSON.stringify({ t: "host", id: best || "" });
+    if (best !== this.hostId) { this.hostId = best; for (const o of this.ctx.getWebSockets()) if (o !== gone) { try { o.send(raw); } catch (e) {} } }
+    else if (newWs) { try { newWs.send(raw); } catch (e) {} }
   }
   bye(ws) {
     const a = ws.deserializeAttachment() || {};
     if (a.id) { const raw = JSON.stringify({ t: "bye", id: a.id }); for (const o of this.ctx.getWebSockets()) if (o !== ws) { try { o.send(raw); } catch (e) {} } }
+    this.hostCheck(null, ws);
   }
   async webSocketClose(ws, code) { this.bye(ws); try { ws.close(code === 1005 ? 1000 : code, "bye"); } catch (e) {} }
   async webSocketError(ws) { this.bye(ws); }
+}
+
+/* ---------------- Y23: Ball Blocks 2D ---------------- */
+const BB_ID = /^(pub[1-3]|[a-z0-9]{6})$/, BB_W = 256, BB_H = 96, BB_MAX = 16, BB_ITEMS = /^[a-z_]{2,16}$/;
+/* Ball Blocks 2D world generator (the same code runs in the game and on the server) */
+function bbGen(seed,W,H){W=W||256;H=H||96;seed=seed|0;const T=new Uint8Array(W*H);
+  const hs=(x,y)=>{let h=(Math.imul(x,374761393)+Math.imul(y,668265263)+Math.imul(seed,1442695041))|0;h=Math.imul(h^(h>>>13),1274126177);h^=h>>>16;return (h>>>0)/4294967296};
+  const n1=x=>{const i=Math.floor(x),f=x-i,u=f*f*(3-2*f);return hs(i,0)*(1-u)+hs(i+1,0)*u};
+  const n2=(x,y)=>{const i=Math.floor(x),j=Math.floor(y),fx=x-i,fy=y-j,ux=fx*fx*(3-2*fx),uy=fy*fy*(3-2*fy);return (hs(i,j)*(1-ux)+hs(i+1,j)*ux)*(1-uy)+(hs(i,j+1)*(1-ux)+hs(i+1,j+1)*ux)*uy};
+  const SEA=50,top=new Int16Array(W),set=(x,y,v)=>{if(x>=0&&y>=0&&x<W&&y<H)T[y*W+x]=v},get=(x,y)=>x>=0&&y>=0&&x<W&&y<H?T[y*W+x]:4;
+  for(let x=0;x<W;x++)top[x]=Math.max(18,Math.min(66,Math.round(42+(n1(x/38)-.5)*30+(n1(x/11+100)-.5)*8)));
+  for(let x=0;x<W;x++){const s=top[x],dd=4+(hs(x,7)*2|0);for(let y=s;y<H;y++){const d=y-s;let v=d===0?(s<28?19:(s>=SEA-1?7:1)):d<dd?(s>=SEA-1?7:2):3;
+      if(d>5&&y<H-3&&n2(x/9,y/6)>.7)v=0;
+      if(v===3){const r=hs(x,y*3+11);if(y>H-16&&r<.014)v=12;else if(y>H-34&&r<.03)v=11;else if(d>10&&r<.055)v=10;else if(r<.095)v=9}
+      if(y>=H-2||(y===H-3&&hs(x,y)<.5))v=4;set(x,y,v)}
+    if(s>SEA)for(let y=SEA;y<s;y++)set(x,y,8)}
+  let last=-9;for(let x=3;x<W-3;x++){const s=top[x];if(get(x,s)!==1||x-last<5||hs(x,99)>.16)continue;last=x;const h=4+(hs(x,98)*3|0);for(let k=1;k<=h;k++)set(x,s-k,5);const ty=s-h;
+    for(let dy=-2;dy<=1;dy++)for(let dx=-2;dx<=2;dx++){if(Math.abs(dx)+Math.abs(dy)>3)continue;if(get(x+dx,ty+dy)===0)set(x+dx,ty+dy,6)}}
+  for(let x=0;x<W;x++){const s=top[x];if(get(x,s)===1&&get(x,s-1)===0){const r=hs(x,55);if(r<.16)set(x,s-1,22);else if(r<.22)set(x,s-1,21)}}
+  /* ---------- structures ---------- */
+  const used=new Uint8Array(W),free=(a,b)=>{for(let x=Math.max(0,a);x<=Math.min(W-1,b);x++)if(used[x])return false;return true},take=(a,b)=>{for(let x=Math.max(0,a);x<=Math.min(W-1,b);x++)used[x]=1};
+  for(let x=(W>>1)-9;x<=(W>>1)+9;x++)used[x]=1;
+  const flat=(x,w)=>{let lo=99,hi=0;for(let i=0;i<w;i++){const t=top[x+i];if(t<lo)lo=t;if(t>hi)hi=t;const v=get(x+i,t);if(v!==1&&v!==2&&v!==19)return -1}return hi-lo<=1?hi:-1};
+  /* little houses (in groups) */
+  for(let x=4;x<W-12;x++){if(hs(x,301)>.05||!free(x-1,x+7))continue;const g=flat(x,7);if(g<0||g>=SEA-1)continue;let n=0;
+    for(let k=0;k<3;k++){const hx=x+k*10;if(hx>W-10||!free(hx-1,hx+7))break;const gg=flat(hx,7);if(gg<0||gg>=SEA-1)break;take(hx-1,hx+8);n++;
+      for(let i=0;i<7;i++){for(let y=gg-6;y<gg;y++)set(hx+i,y,0);set(hx+i,gg,13);for(let y=gg+1;y<gg+3;y++)if(!get(hx+i,y))set(hx+i,y,2)}
+      for(let y=gg-4;y<gg;y++){set(hx,y,5);set(hx+6,y,5)}set(hx,gg-1,0);set(hx,gg-2,0);set(hx+6,gg-3,14);
+      for(let i=0;i<7;i++)set(hx+i,gg-5,15);for(let i=1;i<6;i++)set(hx+i,gg-6,15);for(let i=2;i<5;i++)set(hx+i,gg-7,15);
+      set(hx+1,gg-1,18);set(hx+3,gg-4,20);if(hs(hx,302)<.6)set(hx+5,gg-1,29)}
+    if(n)x+=n*10}
+  /* ruined towers */
+  for(let x=4;x<W-8;x++){if(hs(x,401)>.025||!free(x-1,x+5))continue;const g=flat(x,5);if(g<0||g>=SEA-1)continue;take(x-1,x+5);const h=10+(hs(x,402)*5|0);
+    for(let i=0;i<5;i++){set(x+i,g,24);for(let y=g-h;y<g;y++){const edge=i===0||i===4,top2=y===g-h;if(edge||top2){if(hs(x+i,y)<(y<g-h+4?.55:.88))set(x+i,y,hs(x+i,y+9)<.35?30:24)}else set(x+i,y,0)}}
+    for(let y=g-h+1;y<g;y++)set(x+2,y,27);set(x+1,g-1,0);set(x,g-1,0);set(x,g-2,0);set(x+3,g-h-1,29);set(x+3,g-1,16)}
+  /* underground rooms with treasure */
+  for(let k=0;k<7;k++){const x=6+Math.floor(hs(k,501)*(W-20)),y=top[Math.min(W-1,x+4)]+14+Math.floor(hs(k,502)*(H-top[Math.min(W-1,x+4)]-26));if(y<10||y>H-8)continue;
+    for(let i=0;i<11;i++)for(let j=0;j<7;j++){const xx=x+i,yy=y+j,edge=i===0||i===10||j===0||j===6;if(get(xx,yy)===4)continue;set(xx,yy,edge?(hs(xx,yy)<.35?30:17):0)}
+    set(x+2,y+5,29);if(hs(k,503)<.6)set(x+8,y+5,29);set(x+5,y+1,0);for(let j=y;j>y-4&&j>0;j--)if(get(x+5,j)===3)set(x+5,j,0)}
+  /* floating islands */
+  for(let k=0;k<3;k++){const cx=20+Math.floor(hs(k,601)*(W-40)),cy=6+Math.floor(hs(k,602)*6);if(Math.abs(cx-(W>>1))<12)continue;const rw=4+(hs(k,603)*3|0);
+    for(let i=-rw;i<=rw;i++){const d=rw-Math.abs(i);for(let j=0;j<=1+(d>>1);j++){set(cx+i,cy+j,j===0?1:(j>2?3:2))}}
+    for(let t=1;t<=3;t++)set(cx-1,cy-t,5);for(let dy=-2;dy<=0;dy++)for(let dx=-2;dx<=2;dx++)if(Math.abs(dx)+Math.abs(dy)<3&&get(cx-1+dx,cy-4+dy)===0)set(cx-1+dx,cy-4+dy,6);set(cx+2,cy-1,29)}
+  return T}
+function bbSpawn(T,W,H){W=W||256;H=H||96;for(let dx=0;dx<40;dx++){const x=(W>>1)+(dx%2?-1:1)*(dx>>1);for(let y=0;y<H;y++){const v=T[y*W+x];if(!v||v===21||v===22)continue;if(v===5||v===6||v===8)break;return{x:x+.5,y:y-.6}}}return{x:(W>>1)+.5,y:10}}
+
+const b64e = u8 => { let s = ""; for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192)); return btoa(s); };
+const b64d = s => { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; };
+function smpClean(c) {
+  c = c && typeof c === "object" ? c : {};
+  const str = (v, n) => String(v == null ? "" : v).replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, n);
+  const num = (v, a, b) => Math.max(a, Math.min(b, Math.floor(+v || 0)));
+  const cur = c.cur && typeof c.cur === "object" ? c.cur : {};
+  return {
+    name: str(c.name, 32) || "My SMP", desc: str(c.desc, 140), motd: str(c.motd, 140), rules: str(c.rules, 400), pub: c.pub ? 1 : 0,
+    mode: c.mode === "creative" ? "creative" : "survival", prot: num(c.prot, 0, 40), time: ["day", "night"].includes(c.time) ? c.time : "cycle",
+    cur: { n: str(cur.n, 16) || "Coins", s: str(cur.s, 3) || "¢", start: num(cur.start, 0, 1e6), mine: num(cur.mine, 0, 100) },
+    shop: (Array.isArray(c.shop) ? c.shop : []).slice(0, 30).map(x => x && typeof x === "object" ? { it: str(x.it, 16), n: num(x.n, 1, 999), cur: x.cur === "bc" ? "bc" : "smp", p: num(x.p, 1, x.cur === "bc" ? 100000 : 1e9) } : null).filter(x => x && BB_ITEMS.test(x.it)),
+    cmds: (Array.isArray(c.cmds) ? c.cmds : []).slice(0, 30).map(x => x && typeof x === "object" ? { n: str(x.n, 16).toLowerCase().replace(/[^a-z0-9_]/g, ""), a: String(x.a == null ? "" : x.a).replace(/[\u0000-\u0009\u000b-\u001f<>]/g, "").slice(0, 600), cd: num(x.cd, 0, 86400), own: x.own ? 1 : 0 } : null).filter(x => x && x.n && !["help", "bal", "pay", "shop", "spawn", "list", "cmds", "money", "setspawn", "kick", "mode", "time", "reset", "rules"].includes(x.n)),
+  };
+}
+export class BBWorld extends DurableObject {
+  constructor(ctx, env) { super(ctx, env); this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong")); this.w = null; this.cfg = null; this.cfgT = 0; this.cdm = new Map(); }
+  async load() {
+    if (this.w) return;
+    const S = this.ctx.storage; this.id = this.id || (await S.get("id")) || "";
+    const st = await S.get(["w", "seed", "spawn", "t0"]);
+    if (!st.get("w")) { const seed = Math.floor(Math.random() * 1e9); this.w = bbGen(seed, BB_W, BB_H); this.seed = seed; this.spawn = bbSpawn(this.w, BB_W, BB_H); await S.put({ w: b64e(this.w), seed, spawn: this.spawn, t0: Date.now() }); }
+    else { this.w = b64d(st.get("w")); this.seed = st.get("seed"); this.spawn = st.get("spawn") || bbSpawn(this.w, BB_W, BB_H); }
+    this.t0 = st.get("t0") || Date.now();
+  }
+  async getCfg(force) {
+    const id = this.id || "";
+    if (id.startsWith("pub")) return (this.cfg = { id, name: "Public Server " + id.slice(3), official: 1, pub: 1, mode: "survival", prot: 10, time: "cycle", motd: "Welcome! Be nice and build something cool.", rules: "No griefing other players' builds.", cur: { n: "Coins", s: "¢", start: 0, mine: 0 }, shop: [], cmds: [], owner: "" });
+    if (!force && this.cfg && Date.now() - this.cfgT < 60000) return this.cfg;
+    try { const c = await this.env.ACC.get(this.env.ACC.idFromName("accounts")).smpCfg(id); if (c) { this.cfg = c; this.cfgT = Date.now(); } else this.cfg = null; } catch (e) {}
+    return this.cfg;
+  }
+  async reload() { await this.getCfg(true); if (this.cfg) this.bcast({ t: "cfg", cfg: this.pubCfg() }); }
+  async wipe() { for (const o of this.ctx.getWebSockets()) { try { o.send(JSON.stringify({ t: "kick", m: "This SMP was deleted." })); o.close(1000, "bye"); } catch (e) {} } await this.ctx.storage.deleteAll(); this.w = null; }
+  pubCfg() { const c = this.cfg || {}; return { name: c.name, motd: c.motd, rules: c.rules, mode: c.mode, prot: c.prot, time: c.time, cur: c.cur, shop: c.shop, cmds: (c.cmds || []).map(x => ({ n: x.n, own: x.own })), official: c.official ? 1 : 0 }; }
+  socks() { return this.ctx.getWebSockets().filter(o => (o.deserializeAttachment() || {}).pid); }
+  bcast(m, skip) { const raw = typeof m === "string" ? m : JSON.stringify(m); for (const o of this.ctx.getWebSockets()) if (o !== skip) { try { o.send(raw); } catch (e) {} } }
+  tell(ws, m) { try { ws.send(JSON.stringify(m)); } catch (e) {} }
+  sys(ws, m) { this.tell(ws, { t: "c", sys: 1, m }); }
+  async report() { try { if (this.id) await this.env.ACC.get(this.env.ACC.idFromName("accounts")).smpCount(this.id, this.socks().length); } catch (e) {} }
+  async fetch(req) {
+    const id = String(new URL(req.url).searchParams.get("id") || "");
+    if (!BB_ID.test(id)) return new Response("bad", { status: 400 });
+    if (this.id !== id) { this.id = id; await this.ctx.storage.put("id", id); }
+    const pair = new WebSocketPair(); this.ctx.acceptWebSocket(pair[1]);
+    if (this.ctx.getWebSockets().length > BB_MAX) { this.tell(pair[1], { t: "kick", m: "This server is full." }); try { pair[1].close(1000, "full"); } catch (e) {} }
+    else pair[1].serializeAttachment({ pid: "", ln: "", n: "", t: 0, k: 0 });
+    return new Response(null, { status: 101, webSocket: pair[0] });
+  }
+  async alarm() { if (this.w && this.dirty) { this.dirty = 0; await this.ctx.storage.put({ w: b64e(this.w), spawn: this.spawn }); } }
+  mark() { this.dirty = 1; if (!this.alarmOn) { this.alarmOn = 1; this.ctx.storage.setAlarm(Date.now() + 8000).then(() => { this.alarmOn = 0; }, () => { this.alarmOn = 0; }); } }
+  timeNow() { const c = this.cfg || {}; if (c.time === "day") return 0.25; if (c.time === "night") return 0.75; return ((Date.now() - (this.t0 || 0)) / 600000) % 1; }
+  async bal(ln, d) {
+    if (!ln) return 0; const k = "bal:" + ln; let v = await this.ctx.storage.get(k);
+    if (v == null) v = (this.cfg && this.cfg.cur && this.cfg.cur.start) || 0;
+    if (d) { v = Math.max(0, Math.min(1e12, v + d)); await this.ctx.storage.put(k, v); } else if (!(await this.ctx.storage.get(k) != null)) await this.ctx.storage.put(k, v);
+    return v;
+  }
+  find(name) { name = String(name || "").toLowerCase(); for (const o of this.socks()) { const a = o.deserializeAttachment(); if (a.n.toLowerCase() === name || a.ln === name) return [o, a]; } return [null, null]; }
+  async webSocketMessage(ws, raw) {
+    if (typeof raw !== "string" || raw.length > 4000) return;
+    let m; try { m = JSON.parse(raw); } catch (e) { return; } if (!m || typeof m !== "object") return;
+    const a = ws.deserializeAttachment() || {}, now = Date.now();
+    if (now - a.t > 1000) { a.t = now; a.k = 0; } if (++a.k > 60) { ws.serializeAttachment(a); return; }
+    await this.load(); const cfg = await this.getCfg();
+    if (!cfg) { this.tell(ws, { t: "kick", m: "This SMP does not exist any more." }); try { ws.close(1000, "bye"); } catch (e) {} return; }
+    if (m.t === "hi") {
+      if (a.pid) return;
+      const pid = /^q[a-z0-9]{4,12}$/.test(m.pid) ? m.pid : "q" + Math.random().toString(36).slice(2, 10);
+      let ln = ""; try { if (m.auth && typeof m.auth === "object") ln = await this.env.ACC.get(this.env.ACC.idFromName("accounts")).who(m.auth); } catch (e) {}
+      if (ln) for (const o of this.socks()) { const b = o.deserializeAttachment(); if (b.ln === ln) { this.tell(o, { t: "kick", m: "You joined from another place." }); try { o.close(1000, "dup"); } catch (e) {} } }
+      a.pid = pid; a.ln = ln || ""; a.n = String(m.n || "Player").replace(/[\u0000-\u001f<>]/g, "").slice(0, 16) || "Player"; a.col = /^#[0-9a-f]{6}$/i.test(m.col) ? m.col : "#4cc9f0";
+      a.own = !!(ln && cfg.owner && ln === cfg.owner); ws.serializeAttachment(a);
+      const pl = this.socks().filter(o => o !== ws).map(o => { const b = o.deserializeAttachment(); return { pid: b.pid, n: b.n, col: b.col, x: b.x || 0, y: b.y || 0 }; });
+      this.tell(ws, { t: "w", W: BB_W, H: BB_H, tiles: b64e(this.w), spawn: this.spawn, cfg: this.pubCfg(), you: { pid, own: a.own, ln: a.ln, bal: a.ln ? await this.bal(a.ln) : 0 }, pl, time: this.timeNow() });
+      this.bcast({ t: "join", pid, n: a.n, col: a.col }, ws); this.bcast({ t: "c", sys: 1, m: a.n + " joined." }, ws);
+      await this.report(); return;
+    }
+    if (!a.pid) return;
+    if (m.t === "p") { a.x = +m.x || 0; a.y = +m.y || 0; ws.serializeAttachment(a); this.bcast(JSON.stringify({ t: "p", pid: a.pid, x: Math.round(a.x * 100) / 100, y: Math.round(a.y * 100) / 100, f: m.f ? 1 : 0, sw: m.sw ? 1 : 0, it: String(m.it || "").slice(0, 16) }), ws); return; }
+    if (m.t === "b") {
+      const x = m.x | 0, y = m.y | 0, v = m.v | 0;
+      if (x < 0 || y < 0 || x >= BB_W || y >= BB_H || v < 0 || v > 40) return;
+      const old = this.w[y * BB_W + x]; if (old === 4) return;
+      if (cfg.prot && !a.own && Math.abs(x - this.spawn.x) < cfg.prot && Math.abs(y - this.spawn.y) < cfg.prot) { this.tell(ws, { t: "b", x, y, v: old }); return this.sys(ws, "The spawn area is protected."); }
+      this.w[y * BB_W + x] = v; this.mark(); this.bcast({ t: "b", x, y, v }, ws);
+      if (v === 0 && old && cfg.cur && cfg.cur.mine && a.ln) { const nb = await this.bal(a.ln, cfg.cur.mine); this.tell(ws, { t: "bal", v: nb }); }
+      return;
+    }
+    if (m.t === "buy") {
+      const it = (cfg.shop || [])[m.i | 0]; if (!it || it.cur !== "smp") return;
+      if (!a.ln) return this.sys(ws, "Sign in to use the shop.");
+      const b = await this.bal(a.ln); if (b < it.p) return this.sys(ws, "Not enough " + cfg.cur.n + ".");
+      const nb = await this.bal(a.ln, -it.p); this.tell(ws, { t: "bal", v: nb }); this.tell(ws, { t: "do", a: [["give", it.it, it.n]] }); return this.sys(ws, "Bought " + it.n + " " + it.it.replace(/_/g, " ") + ".");
+    }
+    if (m.t === "c") { const txt = String(m.m || "").replace(/[\u0000-\u001f]/g, "").trim().slice(0, 200); if (!txt) return; if (txt[0] === "/") return this.cmd(ws, a, cfg, txt); this.bcast({ t: "c", n: a.n, m: txt }); return; }
+  }
+  async cmd(ws, a, cfg, txt) {
+    const p = txt.slice(1).split(/\s+/), c = (p[0] || "").toLowerCase(), own = a.own, cur = cfg.cur || { n: "Coins", s: "¢" };
+    const need = () => { if (!own) { this.sys(ws, "Only the owner can do that."); return false; } return true; };
+    if (c === "help") return this.sys(ws, "Commands: /bal /pay <player> <amount> /shop /spawn /list /rules /cmds" + (own ? " · Owner: /money <player> <amount> /setspawn /kick <player> /mode survival|creative /time day|night|cycle /reset" : ""));
+    if (c === "bal") return this.sys(ws, a.ln ? "You have " + (await this.bal(a.ln)) + " " + cur.n + "." : "Sign in to have " + cur.n + ".");
+    if (c === "rules") return this.sys(ws, cfg.rules || "No rules set.");
+    if (c === "list") return this.sys(ws, "Online: " + this.socks().map(o => o.deserializeAttachment().n).join(", "));
+    if (c === "spawn") return this.tell(ws, { t: "do", a: [["tp", this.spawn.x, this.spawn.y]] });
+    if (c === "shop") return this.tell(ws, { t: "do", a: [["shop"]] });
+    if (c === "cmds") return this.sys(ws, (cfg.cmds || []).length ? "Server commands: " + cfg.cmds.filter(x => !x.own || own).map(x => "/" + x.n).join(" ") : "This server has no custom commands.");
+    if (c === "pay") {
+      const [o, b] = this.find(p[1]), n = Math.floor(+p[2] || 0);
+      if (!a.ln) return this.sys(ws, "Sign in first."); if (!o || !b.ln) return this.sys(ws, "That player is not here (or not signed in)."); if (n < 1) return this.sys(ws, "Type an amount.");
+      if ((await this.bal(a.ln)) < n) return this.sys(ws, "Not enough " + cur.n + ".");
+      const mine = await this.bal(a.ln, -n), theirs = await this.bal(b.ln, n);
+      this.tell(ws, { t: "bal", v: mine }); this.tell(o, { t: "bal", v: theirs }); this.sys(o, a.n + " paid you " + n + " " + cur.n + "."); return this.sys(ws, "Paid " + n + " " + cur.n + " to " + b.n + ".");
+    }
+    if (c === "money") { if (!need()) return; const [o, b] = this.find(p[1]), n = Math.floor(+p[2] || 0); if (!o || !b.ln) return this.sys(ws, "That player is not here (or not signed in)."); const v = await this.bal(b.ln, n); this.tell(o, { t: "bal", v }); return this.sys(ws, b.n + " now has " + v + " " + cur.n + "."); }
+    if (c === "setspawn") { if (!need()) return; this.spawn = { x: Math.round((a.x || 0) * 10) / 10, y: Math.round((a.y || 0) * 10) / 10 }; this.mark(); this.bcast({ t: "spawn", spawn: this.spawn }); return this.sys(ws, "Spawn moved here."); }
+    if (c === "kick") { if (!need()) return; const [o, b] = this.find(p[1]); if (!o || o === ws) return this.sys(ws, "That player is not here."); this.tell(o, { t: "kick", m: "You were kicked by the owner." }); try { o.close(1000, "kick"); } catch (e) {} return this.sys(ws, b.n + " was kicked."); }
+    if (c === "mode" || c === "time") {
+      if (!need()) return; if (cfg.official) return this.sys(ws, "Not on public servers.");
+      const v = (p[1] || "").toLowerCase(), nc = Object.assign({}, cfg); delete nc.owner; delete nc.id;
+      if (c === "mode") { if (!["survival", "creative"].includes(v)) return this.sys(ws, "/mode survival or /mode creative"); nc.mode = v; } else { if (!["day", "night", "cycle"].includes(v)) return this.sys(ws, "/time day, night or cycle"); nc.time = v; }
+      try { const acc = this.env.ACC.get(this.env.ACC.idFromName("accounts")); await acc.smpSet(this.id, a.ln, nc); } catch (e) {}
+      await this.getCfg(true); this.bcast({ t: "cfg", cfg: this.pubCfg(), time: this.timeNow() }); return this.sys(ws, "Done.");
+    }
+    if (c === "reset") { if (!need()) return; if (p[1] !== "confirm") return this.sys(ws, "This makes a brand new world. Type /reset confirm"); const seed = Math.floor(Math.random() * 1e9); this.w = bbGen(seed, BB_W, BB_H); this.seed = seed; this.spawn = bbSpawn(this.w, BB_W, BB_H); await this.ctx.storage.put({ w: b64e(this.w), seed, spawn: this.spawn }); this.bcast({ t: "reset", tiles: b64e(this.w), spawn: this.spawn }); return; }
+    const cc = (cfg.cmds || []).find(x => x.n === c);
+    if (!cc) return this.sys(ws, "Unknown command. Type /help");
+    if (cc.own && !own) return this.sys(ws, "Only the owner can use /" + c + ".");
+    const key = c + "|" + (a.ln || a.pid), last = this.cdm.get(key) || 0;
+    if (cc.cd && Date.now() - last < cc.cd * 1000) return this.sys(ws, "Wait " + Math.ceil((cc.cd * 1000 - (Date.now() - last)) / 1000) + "s before using /" + c + " again.");
+    this.cdm.set(key, Date.now());
+    const acts = [], sub = s => s.replace(/\{player\}/g, a.n).replace(/\{arg\}/g, p.slice(1).join(" ").slice(0, 60));
+    for (const line of cc.a.split("\n").slice(0, 12)) {
+      const q = line.trim().split(/\s+/), k = (q[0] || "").toLowerCase(), rest = sub(line.trim().slice(q[0] ? q[0].length : 0).trim());
+      if (k === "say") this.sys(ws, rest);
+      else if (k === "broadcast") this.bcast({ t: "c", sys: 1, m: rest });
+      else if (k === "money") { const n = Math.max(-1e6, Math.min(1e6, Math.floor(+q[1] || 0))); if (a.ln && n) this.tell(ws, { t: "bal", v: await this.bal(a.ln, n) }); }
+      else if (k === "give" && BB_ITEMS.test(q[1] || "")) acts.push(["give", q[1], Math.max(1, Math.min(999, Math.floor(+q[2] || 1)))]);
+      else if (k === "tp") acts.push(q[1] === "spawn" ? ["tp", this.spawn.x, this.spawn.y] : ["tp", Math.max(1, Math.min(BB_W - 2, +q[1] || 0)), Math.max(1, Math.min(BB_H - 3, +q[2] || 0))]);
+      else if (k === "heal") acts.push(["heal"]);
+    }
+    if (acts.length) this.tell(ws, { t: "do", a: acts });
+  }
+  async webSocketClose(ws, code) { this.bye(ws); try { ws.close(code === 1005 ? 1000 : code, "bye"); } catch (e) {} }
+  async webSocketError(ws) { this.bye(ws); }
+  bye(ws) { const a = ws.deserializeAttachment() || {}; if (a.pid) { this.bcast({ t: "left", pid: a.pid }, ws); this.bcast({ t: "c", sys: 1, m: a.n + " left." }, ws); } this.ctx.waitUntil(this.report()); }
 }
