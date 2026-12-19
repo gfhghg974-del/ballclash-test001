@@ -17,7 +17,7 @@
  *   /api/pk/*         Parkour: publish, list, play and like levels made in the level editor
  *   /bfw?s=<sea>&n=<n>  Ball Fruit official servers: one Durable Object per world, no player has to host
  *   /api/bfw?s=<sea>  how many players are on each official Ball Fruit server
- *   /bbw?id=<world>   Ball Blocks 2D worlds (public servers and player SMPs), one Durable Object per world
+ *   /bbw?id=<world>   Ball Blocks 2D worlds (public servers and player SMPs), one BFWorld Durable Object named "bb-<id>" per world
  *   /api/smp/*        Ball Blocks SMPs: list, create, edit (owner), pay the owner in Ball Clash coins, collect earnings
  *   /api/ac/code, /api/ac/look   the game uploads its sync code; admins can look a player up (works when they are offline)
  */
@@ -65,7 +65,7 @@ export default {
       if (p === "/bbw") {
         const id = String(url.searchParams.get("id") || "");
         if (!BB_ID.test(id) || req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
-        return await stub(env.BBW, "bb-" + id).fetch(req);
+        return await stub(env.BFW, "bb-" + id).fetch(req);
       }
       if (p === "/api/rooms") return json({ rooms: await stub(env.LOBBY, "lobby").list() });
       if (p.startsWith("/api/")) {
@@ -769,14 +769,14 @@ export class Accounts extends DurableObject {
     if (p === "/api/smp/save") {
       if (m.owner !== me) return R(403, { error: "Only the owner can change this SMP." });
       m.cfg = smpClean(b.cfg); await S.put("smp:" + id, m);
-      try { await this.env.BBW.get(this.env.BBW.idFromName("bb-" + id)).reload(); } catch (e) {}
+      try { await this.env.BFW.get(this.env.BFW.idFromName("bb-" + id)).reload(); } catch (e) {}
       return R(200, { cfg: m.cfg });
     }
     if (p === "/api/smp/del") {
       if (m.owner !== me) return R(403, { error: "Only the owner can delete this SMP." });
       const ids = ((await S.get("smpi")) || []).filter(x => x !== id), mine = ((await S.get("smpo:" + me)) || []).filter(x => x !== id);
       await S.put({ smpi: ids, ["smpo:" + me]: mine }); await S.delete("smp:" + id);
-      try { await this.env.BBW.get(this.env.BBW.idFromName("bb-" + id)).wipe(); } catch (e) {}
+      try { await this.env.BFW.get(this.env.BFW.idFromName("bb-" + id)).wipe(); } catch (e) {}
       return R(200, { ok: 1 });
     }
     if (p === "/api/smp/pay") {
@@ -950,7 +950,13 @@ export class BFWorld extends DurableObject {
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
   async count() { return this.ctx.getWebSockets().length; }
+  bbe() { return this.bbE || (this.bbE = new BBEngine(this.ctx, this.env)); }
+  isBB(ws) { const a = ws && ws.deserializeAttachment(); return !!(a && a.bb); }
+  async reload() { return this.bbe().reload(); }
+  async wipe() { return this.bbe().wipe(); }
+  async alarm() { return this.bbe().alarm(); }
   async fetch(req) {
+    if (new URL(req.url).pathname === "/bbw") return this.bbe().fetch(req);
     const pair = new WebSocketPair();
     this.ctx.acceptWebSocket(pair[1]);
     if (this.ctx.getWebSockets().length > BFW_MAX) {
@@ -962,6 +968,7 @@ export class BFWorld extends DurableObject {
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
   async webSocketMessage(ws, raw) {
+    if (this.isBB(ws)) return this.bbe().webSocketMessage(ws, raw);
     if (typeof raw !== "string" || raw.length > 16000) return;
     const a = ws.deserializeAttachment() || { id: "", t: 0, n: 0 }, now = Date.now();
     // flood protection: at most 30 messages per 2 seconds from one player
@@ -990,22 +997,25 @@ export class BFWorld extends DurableObject {
     if (a.id) { const raw = JSON.stringify({ t: "bye", id: a.id }); for (const o of this.ctx.getWebSockets()) if (o !== ws) { try { o.send(raw); } catch (e) {} } }
     this.hostCheck(null, ws);
   }
-  async webSocketClose(ws, code) { this.bye(ws); try { ws.close(code === 1005 ? 1000 : code, "bye"); } catch (e) {} }
-  async webSocketError(ws) { this.bye(ws); }
+  async webSocketClose(ws, code) { if (this.isBB(ws)) return this.bbe().webSocketClose(ws, code); this.bye(ws); try { ws.close(code === 1005 ? 1000 : code, "bye"); } catch (e) {} }
+  async webSocketError(ws) { if (this.isBB(ws)) return this.bbe().webSocketError(ws); this.bye(ws); }
 }
 
-/* ---------------- Y23: Ball Blocks 2D ---------------- */
-const BB_ID = /^(pub[1-3]|[a-z0-9]{6})$/, BB_W = 256, BB_H = 96, BB_MAX = 16, BB_ITEMS = /^[a-z_]{2,16}$/;
+/* ---------------- Ball Blocks 2D (Y23, rebuilt in Y25) ----------------
+ * Worlds run inside the BFWorld Durable Object class (named "bb-<id>"), so no extra binding is needed.
+ * A world has two dimensions (0 = overworld, 1 = Nether), each a W*H array of block ids, saved in 100 KB chunks.
+ * Containers (chests, furnaces) are saved as "c:<d>:<x>:<y>". SMP money is "bal:<login>". */
+const BB_ID = /^(pub[1-3]|[a-z0-9]{6})$/, BB_MAX = 16, BB_ITEMS = /^[a-z0-9_]{2,16}$/, BB_NW = 1024, BB_NH = 128;
 /* Ball Blocks 2D world generator (the same code runs in the game and on the server) */
-function bbGen(seed,W,H){W=W||256;H=H||96;seed=seed|0;const T=new Uint8Array(W*H);
-  const hs=(x,y)=>{let h=(Math.imul(x,374761393)+Math.imul(y,668265263)+Math.imul(seed,1442695041))|0;h=Math.imul(h^(h>>>13),1274126177);h^=h>>>16;return (h>>>0)/4294967296};
+function bbHash(seed){return(x,y)=>{let h=(Math.imul(x,374761393)+Math.imul(y,668265263)+Math.imul(seed,1442695041))|0;h=Math.imul(h^(h>>>13),1274126177);h^=h>>>16;return (h>>>0)/4294967296}}
+function bbGen(seed,W,H){W=W||256;H=H||96;seed=seed|0;const T=new Uint8Array(W*H),hs=bbHash(seed);
   const n1=x=>{const i=Math.floor(x),f=x-i,u=f*f*(3-2*f);return hs(i,0)*(1-u)+hs(i+1,0)*u};
   const n2=(x,y)=>{const i=Math.floor(x),j=Math.floor(y),fx=x-i,fy=y-j,ux=fx*fx*(3-2*fx),uy=fy*fy*(3-2*fy);return (hs(i,j)*(1-ux)+hs(i+1,j)*ux)*(1-uy)+(hs(i,j+1)*(1-ux)+hs(i+1,j+1)*ux)*uy};
-  const SEA=50,top=new Int16Array(W),set=(x,y,v)=>{if(x>=0&&y>=0&&x<W&&y<H)T[y*W+x]=v},get=(x,y)=>x>=0&&y>=0&&x<W&&y<H?T[y*W+x]:4;
-  for(let x=0;x<W;x++)top[x]=Math.max(18,Math.min(66,Math.round(42+(n1(x/38)-.5)*30+(n1(x/11+100)-.5)*8)));
-  for(let x=0;x<W;x++){const s=top[x],dd=4+(hs(x,7)*2|0);for(let y=s;y<H;y++){const d=y-s;let v=d===0?(s<28?19:(s>=SEA-1?7:1)):d<dd?(s>=SEA-1?7:2):3;
+  const SEA=Math.round(H*.52),BASE=Math.round(H*.4375),LO=Math.round(H*.1875),HI=Math.round(H*.6875),top=new Int16Array(W),set=(x,y,v)=>{if(x>=0&&y>=0&&x<W&&y<H)T[y*W+x]=v},get=(x,y)=>x>=0&&y>=0&&x<W&&y<H?T[y*W+x]:4;
+  for(let x=0;x<W;x++)top[x]=Math.max(LO,Math.min(HI,Math.round(BASE+(n1(x/38)-.5)*30+(n1(x/11+100)-.5)*8+(n1(x/160+300)-.5)*20)));
+  for(let x=0;x<W;x++){const s=top[x],dd=4+(hs(x,7)*2|0);for(let y=s;y<H;y++){const d=y-s;let v=d===0?(s<LO+10?19:(s>=SEA-1?7:1)):d<dd?(s>=SEA-1?7:2):3;
       if(d>5&&y<H-3&&n2(x/9,y/6)>.7)v=0;
-      if(v===3){const r=hs(x,y*3+11);if(y>H-16&&r<.014)v=12;else if(y>H-34&&r<.03)v=11;else if(d>10&&r<.055)v=10;else if(r<.095)v=9}
+      if(v===3){const r=hs(x,y*3+11);if(y>H-16&&r<.014)v=12;else if(y>H-34&&r<.03)v=11;else if(d>10&&r<.055)v=10;else if(r<.095)v=9;else if(y>H-7&&n2(x/5+50,y/3)>.78)v=38}
       if(y>=H-2||(y===H-3&&hs(x,y)<.5))v=4;set(x,y,v)}
     if(s>SEA)for(let y=SEA;y<s;y++)set(x,y,8)}
   let last=-9;for(let x=3;x<W-3;x++){const s=top[x];if(get(x,s)!==1||x-last<5||hs(x,99)>.16)continue;last=x;const h=4+(hs(x,98)*3|0);for(let k=1;k<=h;k++)set(x,s-k,5);const ty=s-h;
@@ -1014,29 +1024,48 @@ function bbGen(seed,W,H){W=W||256;H=H||96;seed=seed|0;const T=new Uint8Array(W*H
   /* ---------- structures ---------- */
   const used=new Uint8Array(W),free=(a,b)=>{for(let x=Math.max(0,a);x<=Math.min(W-1,b);x++)if(used[x])return false;return true},take=(a,b)=>{for(let x=Math.max(0,a);x<=Math.min(W-1,b);x++)used[x]=1};
   for(let x=(W>>1)-9;x<=(W>>1)+9;x++)used[x]=1;
-  const flat=(x,w)=>{let lo=99,hi=0;for(let i=0;i<w;i++){const t=top[x+i];if(t<lo)lo=t;if(t>hi)hi=t;const v=get(x+i,t);if(v!==1&&v!==2&&v!==19)return -1}return hi-lo<=1?hi:-1};
-  /* little houses (in groups) */
+  const flat=(x,w)=>{let lo=999,hi=0;for(let i=0;i<w;i++){const t=top[x+i];if(t<lo)lo=t;if(t>hi)hi=t;const v=get(x+i,t);if(v!==1&&v!==2&&v!==19)return -1}return hi-lo<=1?hi:-1};
+  /* houses in little villages */
   for(let x=4;x<W-12;x++){if(hs(x,301)>.05||!free(x-1,x+7))continue;const g=flat(x,7);if(g<0||g>=SEA-1)continue;let n=0;
     for(let k=0;k<3;k++){const hx=x+k*10;if(hx>W-10||!free(hx-1,hx+7))break;const gg=flat(hx,7);if(gg<0||gg>=SEA-1)break;take(hx-1,hx+8);n++;
       for(let i=0;i<7;i++){for(let y=gg-6;y<gg;y++)set(hx+i,y,0);set(hx+i,gg,13);for(let y=gg+1;y<gg+3;y++)if(!get(hx+i,y))set(hx+i,y,2)}
-      for(let y=gg-4;y<gg;y++){set(hx,y,5);set(hx+6,y,5)}set(hx,gg-1,0);set(hx,gg-2,0);set(hx+6,gg-3,14);
+      for(let y=gg-4;y<gg;y++){set(hx,y,5);set(hx+6,y,5)}set(hx,gg-1,41);set(hx,gg-2,0);set(hx+6,gg-3,14);
       for(let i=0;i<7;i++)set(hx+i,gg-5,15);for(let i=1;i<6;i++)set(hx+i,gg-6,15);for(let i=2;i<5;i++)set(hx+i,gg-7,15);
-      set(hx+1,gg-1,18);set(hx+3,gg-4,20);if(hs(hx,302)<.6)set(hx+5,gg-1,29)}
+      set(hx+1,gg-1,18);set(hx+3,gg-4,20);if(hs(hx,302)<.7)set(hx+5,gg-1,31);if(hs(hx,303)<.4)set(hx+3,gg-1,43);if(hs(hx,304)<.35)set(hx+4,gg-1,40)}
     if(n)x+=n*10}
   /* ruined towers */
   for(let x=4;x<W-8;x++){if(hs(x,401)>.025||!free(x-1,x+5))continue;const g=flat(x,5);if(g<0||g>=SEA-1)continue;take(x-1,x+5);const h=10+(hs(x,402)*5|0);
     for(let i=0;i<5;i++){set(x+i,g,24);for(let y=g-h;y<g;y++){const edge=i===0||i===4,top2=y===g-h;if(edge||top2){if(hs(x+i,y)<(y<g-h+4?.55:.88))set(x+i,y,hs(x+i,y+9)<.35?30:24)}else set(x+i,y,0)}}
-    for(let y=g-h+1;y<g;y++)set(x+2,y,27);set(x+1,g-1,0);set(x,g-1,0);set(x,g-2,0);set(x+3,g-h-1,29);set(x+3,g-1,16)}
+    for(let y=g-h+1;y<g;y++)set(x+2,y,27);set(x+1,g-1,0);set(x,g-1,0);set(x,g-2,0);set(x+3,g-h-1,31);set(x+3,g-1,16)}
   /* underground rooms with treasure */
-  for(let k=0;k<7;k++){const x=6+Math.floor(hs(k,501)*(W-20)),y=top[Math.min(W-1,x+4)]+14+Math.floor(hs(k,502)*(H-top[Math.min(W-1,x+4)]-26));if(y<10||y>H-8)continue;
+  const rooms=Math.round(7*W/256);for(let k=0;k<rooms;k++){const x=6+Math.floor(hs(k,501)*(W-20)),tt=top[Math.min(W-1,x+4)],y=tt+14+Math.floor(hs(k,502)*Math.max(1,H-tt-26));if(y<10||y>H-8)continue;
     for(let i=0;i<11;i++)for(let j=0;j<7;j++){const xx=x+i,yy=y+j,edge=i===0||i===10||j===0||j===6;if(get(xx,yy)===4)continue;set(xx,yy,edge?(hs(xx,yy)<.35?30:17):0)}
-    set(x+2,y+5,29);if(hs(k,503)<.6)set(x+8,y+5,29);set(x+5,y+1,0);for(let j=y;j>y-4&&j>0;j--)if(get(x+5,j)===3)set(x+5,j,0)}
+    set(x+2,y+5,31);if(hs(k,503)<.6)set(x+8,y+5,31);set(x+5,y+1,0);for(let j=y;j>y-4&&j>0;j--)if(get(x+5,j)===3)set(x+5,j,0)}
   /* floating islands */
-  for(let k=0;k<3;k++){const cx=20+Math.floor(hs(k,601)*(W-40)),cy=6+Math.floor(hs(k,602)*6);if(Math.abs(cx-(W>>1))<12)continue;const rw=4+(hs(k,603)*3|0);
+  const isl=Math.round(3*W/256);for(let k=0;k<isl;k++){const cx=20+Math.floor(hs(k,601)*(W-40)),cy=6+Math.floor(hs(k,602)*6);if(Math.abs(cx-(W>>1))<12)continue;const rw=4+(hs(k,603)*3|0);
     for(let i=-rw;i<=rw;i++){const d=rw-Math.abs(i);for(let j=0;j<=1+(d>>1);j++){set(cx+i,cy+j,j===0?1:(j>2?3:2))}}
-    for(let t=1;t<=3;t++)set(cx-1,cy-t,5);for(let dy=-2;dy<=0;dy++)for(let dx=-2;dx<=2;dx++)if(Math.abs(dx)+Math.abs(dy)<3&&get(cx-1+dx,cy-4+dy)===0)set(cx-1+dx,cy-4+dy,6);set(cx+2,cy-1,29)}
+    for(let t=1;t<=3;t++)set(cx-1,cy-t,5);for(let dy=-2;dy<=0;dy++)for(let dx=-2;dx<=2;dx++)if(Math.abs(dx)+Math.abs(dy)<3&&get(cx-1+dx,cy-4+dy)===0)set(cx-1+dx,cy-4+dy,6);set(cx+2,cy-1,31)}
+  /* a ruined portal, so the Nether can be found */
+  const rp=Math.round(2*W/256);for(let k=0;k<rp;k++){const x=10+Math.floor(hs(k,701)*(W-24));if(!free(x-1,x+4))continue;const g=flat(x,4);if(g<0||g>=SEA-1)continue;take(x-1,x+4);
+    for(let i=0;i<4;i++)for(let j=1;j<=5;j++){const edge=i===0||i===3||j===1||j===5;if(edge){if(hs(x+i,g-j)<.8)set(x+i,g-j,38)}else set(x+i,g-j,0)}set(x+4,g-1,31)}
+  return T}
+function bbGenNether(seed,W,H){W=W||256;H=H||96;const T=new Uint8Array(W*H),hs=bbHash((seed|0)^0x5bd1e995);
+  const n2=(x,y)=>{const i=Math.floor(x),j=Math.floor(y),fx=x-i,fy=y-j,ux=fx*fx*(3-2*fx),uy=fy*fy*(3-2*fy);return (hs(i,j)*(1-ux)+hs(i+1,j)*ux)*(1-uy)+(hs(i,j+1)*(1-ux)+hs(i+1,j+1)*ux)*uy};
+  const set=(x,y,v)=>{if(x>=0&&y>=0&&x<W&&y<H)T[y*W+x]=v},get=(x,y)=>x>=0&&y>=0&&x<W&&y<H?T[y*W+x]:4,LAVA=Math.round(H*.8);
+  for(let y=0;y<H;y++)for(let x=0;x<W;x++){let v=32;const c=n2(x/22,y/11)*.7+n2(x/7+90,y/5)*.3;if(y>3&&y<H-4&&c>.47)v=y>=LAVA?33:0;
+    if(v===32){const r=hs(x,y);if(r<.03)v=36;else if(r<.05&&n2(x/6,y/6)>.6)v=35}if(y<2||y>=H-2)v=4;set(x,y,v)}
+  for(let x=0;x<W;x++)for(let y=3;y<H-4;y++){if(get(x,y)===0&&get(x,y-1)===32&&hs(x,y+500)<.05){for(let k=0;k<3;k++)if(get(x+k-1,y)===0)set(x+k-1,y,34);set(x,y+1,34)}
+    if(get(x,y)===0&&get(x,y+1)===32&&hs(x,y+700)<.08&&y<LAVA)set(x,y+1,35)}
+  /* nether fortresses: long brick bridges with rooms */
+  const nf=Math.max(1,Math.round(2*W/256));for(let k=0;k<nf;k++){const x0=10+Math.floor(hs(k,801)*(W-70)),y0=Math.round(H*.45)+Math.floor(hs(k,802)*10),len=40+Math.floor(hs(k,803)*20);
+    for(let i=0;i<len;i++){const x=x0+i;for(let j=-5;j<0;j++)set(x,y0+j,0);set(x,y0,37);set(x,y0+1,37);if(i%8===0)for(let j=y0+2;j<H-2&&get(x,j)!==37;j++){if(get(x,j)===33||get(x,j)===0||get(x,j)===32)set(x,j,37)}if(i%4===0)set(x,y0-1,37)}
+    for(let r=0;r<2;r++){const rx=x0+8+r*(len>>1);for(let i=0;i<9;i++)for(let j=-6;j<=0;j++){const edge=i===0||i===8||j===-6;set(rx+i,y0+j,edge?37:0)}set(rx,y0-1,0);set(rx,y0-2,0);set(rx+8,y0-1,0);set(rx+8,y0-2,0);set(rx+4,y0-1,31);set(rx+4,y0-5,34)}}
   return T}
 function bbSpawn(T,W,H){W=W||256;H=H||96;for(let dx=0;dx<40;dx++){const x=(W>>1)+(dx%2?-1:1)*(dx>>1);for(let y=0;y<H;y++){const v=T[y*W+x];if(!v||v===21||v===22)continue;if(v===5||v===6||v===8)break;return{x:x+.5,y:y-.6}}}return{x:(W>>1)+.5,y:10}}
+/* what you find in a chest the first time it is opened */
+function bbLootRoll(r,nether){const L=nether?[['gold',1,4,.6],['quartz',2,6,.6],['obsidian',1,3,.4],['gem',1,2,.35],['glowstone',1,4,.4],['cooked_meat',1,3,.4],['gem_sword',1,1,.08],['igniter',1,1,.2]]
+  :[['iron',1,4,.7],['gold',1,3,.5],['coal',2,6,.7],['gem',1,2,.3],['apple',1,3,.5],['bread',1,2,.4],['torch',4,8,.6],['cooked_meat',1,3,.4],['iron_pick',1,1,.12],['iron_sword',1,1,.1],['gem_sword',1,1,.04],['obsidian',1,4,.2],['igniter',1,1,.15]];
+  const s=new Array(27).fill(null);for(const [it,a,b,ch] of L)if(r()<ch){let k=Math.floor(r()*27),g=0;while(s[k]&&g++<30)k=(k+1)%27;s[k]={id:it,n:a+Math.floor(r()*(b-a+1))}}if(s.every(x=>!x))s[13]={id:'coal',n:3};return s}
 
 const b64e = u8 => { let s = ""; for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192)); return btoa(s); };
 const b64d = s => { const b = atob(s), u = new Uint8Array(b.length); for (let i = 0; i < b.length; i++) u[i] = b.charCodeAt(i); return u; };
@@ -1045,87 +1074,135 @@ function smpClean(c) {
   const str = (v, n) => String(v == null ? "" : v).replace(/[\u0000-\u001f<>]/g, "").trim().slice(0, n);
   const num = (v, a, b) => Math.max(a, Math.min(b, Math.floor(+v || 0)));
   const cur = c.cur && typeof c.cur === "object" ? c.cur : {};
+  const iid = v => { v = String(v == null ? "" : v).toLowerCase(); return BB_ITEMS.test(v) ? v : ""; };
+  const items = (Array.isArray(c.items) ? c.items : []).slice(0, 24).map(x => {
+    if (!x || typeof x !== "object") return null; const id = String(x.id || "").toLowerCase(); if (!/^c_[a-z0-9_]{1,14}$/.test(id)) return null;
+    const r = x.r && typeof x.r === "object" ? x.r : {}, g = Array.isArray(r.g) ? r.g : [];
+    return { id, n: str(x.n, 24) || id, k: ["item", "block", "food", "weapon", "tool"].includes(x.k) ? x.k : "item", col: /^#[0-9a-f]{6}$/i.test(x.col) ? x.col : "#e63946",
+      ic: ["gem", "ingot", "orb", "dust", "stick", "apple", "plain", "ore", "bricks", "planks", "glow"].includes(x.ic) ? x.ic : "gem", v: num(x.v, 0, 20), lt: num(x.lt, 0, 15),
+      r: { g: [0, 1, 2].map(i => [0, 1, 2].map(j => iid((g[i] || [])[j]))), n: num(r.n, 1, 64) }, sm: iid(x.sm) };
+  }).filter(Boolean);
+  const seen = new Set(), items2 = items.filter(x => !seen.has(x.id) && seen.add(x.id));
   return {
     name: str(c.name, 32) || "My SMP", desc: str(c.desc, 140), motd: str(c.motd, 140), rules: str(c.rules, 400), pub: c.pub ? 1 : 0,
-    mode: c.mode === "creative" ? "creative" : "survival", prot: num(c.prot, 0, 40), time: ["day", "night"].includes(c.time) ? c.time : "cycle",
+    mode: c.mode === "creative" ? "creative" : "survival", prot: num(c.prot, 0, 40), time: ["day", "night"].includes(c.time) ? c.time : "cycle", nether: c.nether === 0 ? 0 : 1,
     cur: { n: str(cur.n, 16) || "Coins", s: str(cur.s, 3) || "¢", start: num(cur.start, 0, 1e6), mine: num(cur.mine, 0, 100) },
-    shop: (Array.isArray(c.shop) ? c.shop : []).slice(0, 30).map(x => x && typeof x === "object" ? { it: str(x.it, 16), n: num(x.n, 1, 999), cur: x.cur === "bc" ? "bc" : "smp", p: num(x.p, 1, x.cur === "bc" ? 100000 : 1e9) } : null).filter(x => x && BB_ITEMS.test(x.it)),
+    shop: (Array.isArray(c.shop) ? c.shop : []).slice(0, 30).map(x => x && typeof x === "object" ? { it: iid(x.it), n: num(x.n, 1, 999), cur: x.cur === "bc" ? "bc" : "smp", p: num(x.p, 1, x.cur === "bc" ? 100000 : 1e9) } : null).filter(x => x && x.it),
     cmds: (Array.isArray(c.cmds) ? c.cmds : []).slice(0, 30).map(x => x && typeof x === "object" ? { n: str(x.n, 16).toLowerCase().replace(/[^a-z0-9_]/g, ""), a: String(x.a == null ? "" : x.a).replace(/[\u0000-\u0009\u000b-\u001f<>]/g, "").slice(0, 600), cd: num(x.cd, 0, 86400), own: x.own ? 1 : 0 } : null).filter(x => x && x.n && !["help", "bal", "pay", "shop", "spawn", "list", "cmds", "money", "setspawn", "kick", "mode", "time", "reset", "rules"].includes(x.n)),
+    items: items2,
   };
 }
-export class BBWorld extends DurableObject {
-  constructor(ctx, env) { super(ctx, env); this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong")); this.w = null; this.cfg = null; this.cfgT = 0; this.cdm = new Map(); }
-  async load() {
-    if (this.w) return;
-    const S = this.ctx.storage; this.id = this.id || (await S.get("id")) || "";
-    const st = await S.get(["w", "seed", "spawn", "t0"]);
-    if (!st.get("w")) { const seed = Math.floor(Math.random() * 1e9); this.w = bbGen(seed, BB_W, BB_H); this.seed = seed; this.spawn = bbSpawn(this.w, BB_W, BB_H); await S.put({ w: b64e(this.w), seed, spawn: this.spawn, t0: Date.now() }); }
-    else { this.w = b64d(st.get("w")); this.seed = st.get("seed"); this.spawn = st.get("spawn") || bbSpawn(this.w, BB_W, BB_H); }
-    this.t0 = st.get("t0") || Date.now();
+/* the game engine of one Ball Blocks world (used by BFWorld for "bb-" names, and by the old BBWorld class) */
+class BBEngine {
+  constructor(ctx, env) { this.ctx = ctx; this.env = env; this.w = [null, null]; this.cfg = null; this.cfgT = 0; this.cdm = new Map(); this.dirty = [0, 0]; }
+  acc() { return this.env.ACC.get(this.env.ACC.idFromName("accounts")); }
+  async getArr(d) {
+    const S = this.ctx.storage, pre = d ? "n" : "w", nc = await S.get(pre + "#");
+    if (nc) { const parts = await S.get(Array.from({ length: nc }, (_, i) => pre + i)); let s = ""; for (let i = 0; i < nc; i++) s += parts.get(pre + i) || ""; return b64d(s); }
+    if (!d) { const old = await S.get("w"); if (old) return b64d(old); }
+    return null;
   }
+  async putArr(d) {
+    const S = this.ctx.storage, pre = d ? "n" : "w", s = b64e(this.w[d]), CH = 100000, n = Math.ceil(s.length / CH), o = { [pre + "#"]: n };
+    for (let i = 0; i < n; i++) o[pre + i] = s.slice(i * CH, (i + 1) * CH);
+    await S.put(o);
+  }
+  async load() {
+    if (this.w[0]) return;
+    const S = this.ctx.storage; this.id = this.id || (await S.get("id")) || "";
+    const st = await S.get(["seed", "spawn", "t0", "W", "H"]);
+    let T = await this.getArr(0);
+    if (!T) { this.W = BB_NW; this.H = BB_NH; this.seed = Math.floor(Math.random() * 1e9); T = bbGen(this.seed, this.W, this.H); this.w[0] = T; this.spawn = bbSpawn(T, this.W, this.H); this.t0 = Date.now(); await S.put({ seed: this.seed, spawn: this.spawn, t0: this.t0, W: this.W, H: this.H }); await this.putArr(0); }
+    else { this.w[0] = T; this.W = st.get("W") || 256; this.H = st.get("H") || 96; this.seed = st.get("seed") || 1; this.spawn = st.get("spawn") || bbSpawn(T, this.W, this.H); this.t0 = st.get("t0") || Date.now(); }
+  }
+  async nether() { if (this.w[1]) return this.w[1]; let N = await this.getArr(1); if (!N) { N = bbGenNether(this.seed, this.W, this.H); this.w[1] = N; await this.putArr(1); } this.w[1] = N; return N; }
   async getCfg(force) {
     const id = this.id || "";
-    if (id.startsWith("pub")) return (this.cfg = { id, name: "Public Server " + id.slice(3), official: 1, pub: 1, mode: "survival", prot: 10, time: "cycle", motd: "Welcome! Be nice and build something cool.", rules: "No griefing other players' builds.", cur: { n: "Coins", s: "¢", start: 0, mine: 0 }, shop: [], cmds: [], owner: "" });
+    if (id.startsWith("pub")) return (this.cfg = { id, name: "Public Server " + id.slice(3), official: 1, pub: 1, mode: "survival", prot: 10, time: "cycle", nether: 1, motd: "Welcome! Be nice and build something cool.", rules: "No griefing other players' builds.", cur: { n: "Coins", s: "¢", start: 0, mine: 0 }, shop: [], cmds: [], items: [], owner: "" });
     if (!force && this.cfg && Date.now() - this.cfgT < 60000) return this.cfg;
-    try { const c = await this.env.ACC.get(this.env.ACC.idFromName("accounts")).smpCfg(id); if (c) { this.cfg = c; this.cfgT = Date.now(); } else this.cfg = null; } catch (e) {}
+    try { const c = await this.acc().smpCfg(id); if (c) { this.cfg = c; this.cfgT = Date.now(); } else this.cfg = null; } catch (e) {}
     return this.cfg;
   }
   async reload() { await this.getCfg(true); if (this.cfg) this.bcast({ t: "cfg", cfg: this.pubCfg() }); }
-  async wipe() { for (const o of this.ctx.getWebSockets()) { try { o.send(JSON.stringify({ t: "kick", m: "This SMP was deleted." })); o.close(1000, "bye"); } catch (e) {} } await this.ctx.storage.deleteAll(); this.w = null; }
-  pubCfg() { const c = this.cfg || {}; return { name: c.name, motd: c.motd, rules: c.rules, mode: c.mode, prot: c.prot, time: c.time, cur: c.cur, shop: c.shop, cmds: (c.cmds || []).map(x => ({ n: x.n, own: x.own })), official: c.official ? 1 : 0 }; }
+  async wipe() { for (const o of this.ctx.getWebSockets()) { try { o.send(JSON.stringify({ t: "kick", m: "This SMP was deleted." })); o.close(1000, "bye"); } catch (e) {} } await this.ctx.storage.deleteAll(); this.w = [null, null]; }
+  pubCfg() { const c = this.cfg || {}; return { name: c.name, motd: c.motd, rules: c.rules, mode: c.mode, prot: c.prot, time: c.time, nether: c.nether === 0 ? 0 : 1, cur: c.cur, shop: c.shop, items: c.items || [], cmds: (c.cmds || []).map(x => ({ n: x.n, own: x.own })), official: c.official ? 1 : 0 }; }
   socks() { return this.ctx.getWebSockets().filter(o => (o.deserializeAttachment() || {}).pid); }
-  bcast(m, skip) { const raw = typeof m === "string" ? m : JSON.stringify(m); for (const o of this.ctx.getWebSockets()) if (o !== skip) { try { o.send(raw); } catch (e) {} } }
+  bcast(m, skip, d) { const raw = typeof m === "string" ? m : JSON.stringify(m); for (const o of this.ctx.getWebSockets()) if (o !== skip) { if (d != null && ((o.deserializeAttachment() || {}).d || 0) !== d) continue; try { o.send(raw); } catch (e) {} } }
   tell(ws, m) { try { ws.send(JSON.stringify(m)); } catch (e) {} }
   sys(ws, m) { this.tell(ws, { t: "c", sys: 1, m }); }
-  async report() { try { if (this.id) await this.env.ACC.get(this.env.ACC.idFromName("accounts")).smpCount(this.id, this.socks().length); } catch (e) {} }
+  async report() { try { if (this.id) await this.acc().smpCount(this.id, this.socks().length); } catch (e) {} }
   async fetch(req) {
     const id = String(new URL(req.url).searchParams.get("id") || "");
     if (!BB_ID.test(id)) return new Response("bad", { status: 400 });
     if (this.id !== id) { this.id = id; await this.ctx.storage.put("id", id); }
     const pair = new WebSocketPair(); this.ctx.acceptWebSocket(pair[1]);
     if (this.ctx.getWebSockets().length > BB_MAX) { this.tell(pair[1], { t: "kick", m: "This server is full." }); try { pair[1].close(1000, "full"); } catch (e) {} }
-    else pair[1].serializeAttachment({ pid: "", ln: "", n: "", t: 0, k: 0 });
+    else pair[1].serializeAttachment({ bb: 1, pid: "", ln: "", n: "", t: 0, k: 0, d: 0 });
     return new Response(null, { status: 101, webSocket: pair[0] });
   }
-  async alarm() { if (this.w && this.dirty) { this.dirty = 0; await this.ctx.storage.put({ w: b64e(this.w), spawn: this.spawn }); } }
-  mark() { this.dirty = 1; if (!this.alarmOn) { this.alarmOn = 1; this.ctx.storage.setAlarm(Date.now() + 8000).then(() => { this.alarmOn = 0; }, () => { this.alarmOn = 0; }); } }
+  async alarm() { for (const d of [0, 1]) if (this.w[d] && this.dirty[d]) { this.dirty[d] = 0; await this.putArr(d); } if (this.spawnDirty) { this.spawnDirty = 0; await this.ctx.storage.put("spawn", this.spawn); } }
+  mark(d) { this.dirty[d] = 1; if (!this.alarmOn) { this.alarmOn = 1; this.ctx.storage.setAlarm(Date.now() + 8000).then(() => { this.alarmOn = 0; }, () => { this.alarmOn = 0; }); } }
   timeNow() { const c = this.cfg || {}; if (c.time === "day") return 0.25; if (c.time === "night") return 0.75; return ((Date.now() - (this.t0 || 0)) / 600000) % 1; }
   async bal(ln, d) {
-    if (!ln) return 0; const k = "bal:" + ln; let v = await this.ctx.storage.get(k);
-    if (v == null) v = (this.cfg && this.cfg.cur && this.cfg.cur.start) || 0;
-    if (d) { v = Math.max(0, Math.min(1e12, v + d)); await this.ctx.storage.put(k, v); } else if (!(await this.ctx.storage.get(k) != null)) await this.ctx.storage.put(k, v);
+    if (!ln) return 0; const k = "bal:" + ln; let v = await this.ctx.storage.get(k); const had = v != null;
+    if (!had) v = (this.cfg && this.cfg.cur && this.cfg.cur.start) || 0;
+    if (d) { v = Math.max(0, Math.min(1e12, v + d)); await this.ctx.storage.put(k, v); } else if (!had) await this.ctx.storage.put(k, v);
     return v;
   }
   find(name) { name = String(name || "").toLowerCase(); for (const o of this.socks()) { const a = o.deserializeAttachment(); if (a.n.toLowerCase() === name || a.ln === name) return [o, a]; } return [null, null]; }
+  ckey(d, x, y) { return "c:" + (d ? 1 : 0) + ":" + (x | 0) + ":" + (y | 0); }
+  cleanCont(c) {
+    if (!c || typeof c !== "object" || !Array.isArray(c.s)) return null;
+    const s = c.s.slice(0, 27).map(x => x && typeof x === "object" && BB_ITEMS.test(String(x.id)) ? { id: String(x.id), n: Math.max(1, Math.min(64, x.n | 0)) } : null);
+    return { k: c.k === "f" ? "f" : "c", s, burn: Math.max(0, +c.burn || 0), bm: Math.max(0, +c.bm || 0), pr: Math.max(0, +c.pr || 0) };
+  }
   async webSocketMessage(ws, raw) {
-    if (typeof raw !== "string" || raw.length > 4000) return;
+    if (typeof raw !== "string" || raw.length > 8000) return;
     let m; try { m = JSON.parse(raw); } catch (e) { return; } if (!m || typeof m !== "object") return;
     const a = ws.deserializeAttachment() || {}, now = Date.now();
     if (now - a.t > 1000) { a.t = now; a.k = 0; } if (++a.k > 60) { ws.serializeAttachment(a); return; }
     await this.load(); const cfg = await this.getCfg();
     if (!cfg) { this.tell(ws, { t: "kick", m: "This SMP does not exist any more." }); try { ws.close(1000, "bye"); } catch (e) {} return; }
+    const W = this.W, H = this.H;
     if (m.t === "hi") {
       if (a.pid) return;
       const pid = /^q[a-z0-9]{4,12}$/.test(m.pid) ? m.pid : "q" + Math.random().toString(36).slice(2, 10);
-      let ln = ""; try { if (m.auth && typeof m.auth === "object") ln = await this.env.ACC.get(this.env.ACC.idFromName("accounts")).who(m.auth); } catch (e) {}
+      let ln = ""; try { if (m.auth && typeof m.auth === "object") ln = await this.acc().who(m.auth); } catch (e) {}
       if (ln) for (const o of this.socks()) { const b = o.deserializeAttachment(); if (b.ln === ln) { this.tell(o, { t: "kick", m: "You joined from another place." }); try { o.close(1000, "dup"); } catch (e) {} } }
-      a.pid = pid; a.ln = ln || ""; a.n = String(m.n || "Player").replace(/[\u0000-\u001f<>]/g, "").slice(0, 16) || "Player"; a.col = /^#[0-9a-f]{6}$/i.test(m.col) ? m.col : "#4cc9f0";
+      a.pid = pid; a.ln = ln || ""; a.n = String(m.n || "Player").replace(/[\u0000-\u001f<>]/g, "").slice(0, 16) || "Player"; a.col = /^#[0-9a-f]{6}$/i.test(m.col) ? m.col : "#4cc9f0"; a.d = 0;
       a.own = !!(ln && cfg.owner && ln === cfg.owner); ws.serializeAttachment(a);
-      const pl = this.socks().filter(o => o !== ws).map(o => { const b = o.deserializeAttachment(); return { pid: b.pid, n: b.n, col: b.col, x: b.x || 0, y: b.y || 0 }; });
-      this.tell(ws, { t: "w", W: BB_W, H: BB_H, tiles: b64e(this.w), spawn: this.spawn, cfg: this.pubCfg(), you: { pid, own: a.own, ln: a.ln, bal: a.ln ? await this.bal(a.ln) : 0 }, pl, time: this.timeNow() });
+      const pl = this.socks().filter(o => o !== ws).map(o => { const b = o.deserializeAttachment(); return { pid: b.pid, n: b.n, col: b.col, x: b.x || 0, y: b.y || 0, d: b.d || 0 }; });
+      this.tell(ws, { t: "w", W, H, tiles: b64e(this.w[0]), spawn: this.spawn, cfg: this.pubCfg(), you: { pid, own: a.own, ln: a.ln, bal: a.ln ? await this.bal(a.ln) : 0 }, pl, time: this.timeNow() });
       this.bcast({ t: "join", pid, n: a.n, col: a.col }, ws); this.bcast({ t: "c", sys: 1, m: a.n + " joined." }, ws);
       await this.report(); return;
     }
     if (!a.pid) return;
-    if (m.t === "p") { a.x = +m.x || 0; a.y = +m.y || 0; ws.serializeAttachment(a); this.bcast(JSON.stringify({ t: "p", pid: a.pid, x: Math.round(a.x * 100) / 100, y: Math.round(a.y * 100) / 100, f: m.f ? 1 : 0, sw: m.sw ? 1 : 0, it: String(m.it || "").slice(0, 16) }), ws); return; }
+    const D = m.d ? 1 : 0;
+    if (m.t === "dim") {
+      if (D && cfg.nether === 0) return this.sys(ws, "The Nether is turned off on this server.");
+      const T = D ? await this.nether() : this.w[0]; a.d = D; ws.serializeAttachment(a);
+      this.tell(ws, { t: "wd", d: D, tiles: b64e(T) }); this.bcast({ t: "p", pid: a.pid, x: a.x || 0, y: a.y || 0, d: D }, ws); return;
+    }
+    if (m.t === "p") { a.x = +m.x || 0; a.y = +m.y || 0; a.d = D; ws.serializeAttachment(a); this.bcast(JSON.stringify({ t: "p", pid: a.pid, d: D, x: Math.round(a.x * 100) / 100, y: Math.round(a.y * 100) / 100, f: m.f ? 1 : 0, sw: m.sw ? 1 : 0, it: String(m.it || "").slice(0, 16) }), ws); return; }
     if (m.t === "b") {
-      const x = m.x | 0, y = m.y | 0, v = m.v | 0;
-      if (x < 0 || y < 0 || x >= BB_W || y >= BB_H || v < 0 || v > 40) return;
-      const old = this.w[y * BB_W + x]; if (old === 4) return;
-      if (cfg.prot && !a.own && Math.abs(x - this.spawn.x) < cfg.prot && Math.abs(y - this.spawn.y) < cfg.prot) { this.tell(ws, { t: "b", x, y, v: old }); return this.sys(ws, "The spawn area is protected."); }
-      this.w[y * BB_W + x] = v; this.mark(); this.bcast({ t: "b", x, y, v }, ws);
+      const x = m.x | 0, y = m.y | 0, v = m.v | 0; if (x < 0 || y < 0 || x >= W || y >= H || v < 0 || v > 127) return;
+      const T = D ? await this.nether() : this.w[0], old = T[y * W + x]; if (old === 4) return;
+      if (!D && cfg.prot && !a.own && Math.abs(x - this.spawn.x) < cfg.prot && Math.abs(y - this.spawn.y) < cfg.prot) { this.tell(ws, { t: "b", d: D, x, y, v: old }); return this.sys(ws, "The spawn area is protected."); }
+      T[y * W + x] = v; this.mark(D); this.bcast({ t: "b", d: D, x, y, v }, ws);
+      if ((old === 31 || old === 40) && v !== old) { const k = this.ckey(D, x, y), c = await this.ctx.storage.get(k); await this.ctx.storage.delete(k); if (c && c.s) this.tell(ws, { t: "spill", s: c.s.filter(Boolean) }); else if (old === 31 && !c) this.tell(ws, { t: "spill", s: bbLootRoll(Math.random, D).filter(Boolean) }); }
+      if ((v === 31 || v === 40) && old !== v) await this.ctx.storage.put(this.ckey(D, x, y), { k: v === 40 ? "f" : "c", s: new Array(v === 40 ? 3 : 27).fill(null) });
       if (v === 0 && old && cfg.cur && cfg.cur.mine && a.ln) { const nb = await this.bal(a.ln, cfg.cur.mine); this.tell(ws, { t: "bal", v: nb }); }
       return;
+    }
+    if (m.t === "co") {
+      const x = m.x | 0, y = m.y | 0, T = D ? await this.nether() : this.w[0], v = T[y * W + x] || 0; if (v !== 31 && v !== 40) return;
+      const k = this.ckey(D, x, y); let c = await this.ctx.storage.get(k);
+      if (!c) { c = v === 40 ? { k: "f", s: [null, null, null] } : { k: "c", s: bbLootRoll(Math.random, D) }; await this.ctx.storage.put(k, c); }
+      this.tell(ws, { t: "ct", d: D, x, y, c }); return;
+    }
+    if (m.t === "cs") {
+      const x = m.x | 0, y = m.y | 0, T = D ? await this.nether() : this.w[0], v = T[y * W + x] || 0; if (v !== 31 && v !== 40) return;
+      const c = this.cleanCont(m.c); if (!c) return; await this.ctx.storage.put(this.ckey(D, x, y), c); this.bcast({ t: "ct", d: D, x, y, c }, ws, D); return;
     }
     if (m.t === "buy") {
       const it = (cfg.shop || [])[m.i | 0]; if (!it || it.cur !== "smp") return;
@@ -1142,7 +1219,7 @@ export class BBWorld extends DurableObject {
     if (c === "bal") return this.sys(ws, a.ln ? "You have " + (await this.bal(a.ln)) + " " + cur.n + "." : "Sign in to have " + cur.n + ".");
     if (c === "rules") return this.sys(ws, cfg.rules || "No rules set.");
     if (c === "list") return this.sys(ws, "Online: " + this.socks().map(o => o.deserializeAttachment().n).join(", "));
-    if (c === "spawn") return this.tell(ws, { t: "do", a: [["tp", this.spawn.x, this.spawn.y]] });
+    if (c === "spawn") return this.tell(ws, { t: "do", a: [["tp", this.spawn.x, this.spawn.y, 0]] });
     if (c === "shop") return this.tell(ws, { t: "do", a: [["shop"]] });
     if (c === "cmds") return this.sys(ws, (cfg.cmds || []).length ? "Server commands: " + cfg.cmds.filter(x => !x.own || own).map(x => "/" + x.n).join(" ") : "This server has no custom commands.");
     if (c === "pay") {
@@ -1153,16 +1230,23 @@ export class BBWorld extends DurableObject {
       this.tell(ws, { t: "bal", v: mine }); this.tell(o, { t: "bal", v: theirs }); this.sys(o, a.n + " paid you " + n + " " + cur.n + "."); return this.sys(ws, "Paid " + n + " " + cur.n + " to " + b.n + ".");
     }
     if (c === "money") { if (!need()) return; const [o, b] = this.find(p[1]), n = Math.floor(+p[2] || 0); if (!o || !b.ln) return this.sys(ws, "That player is not here (or not signed in)."); const v = await this.bal(b.ln, n); this.tell(o, { t: "bal", v }); return this.sys(ws, b.n + " now has " + v + " " + cur.n + "."); }
-    if (c === "setspawn") { if (!need()) return; this.spawn = { x: Math.round((a.x || 0) * 10) / 10, y: Math.round((a.y || 0) * 10) / 10 }; this.mark(); this.bcast({ t: "spawn", spawn: this.spawn }); return this.sys(ws, "Spawn moved here."); }
+    if (c === "setspawn") { if (!need()) return; if (a.d) return this.sys(ws, "Set the spawn in the overworld."); this.spawn = { x: Math.round((a.x || 0) * 10) / 10, y: Math.round((a.y || 0) * 10) / 10 }; this.spawnDirty = 1; this.mark(0); this.bcast({ t: "spawn", spawn: this.spawn }); return this.sys(ws, "Spawn moved here."); }
     if (c === "kick") { if (!need()) return; const [o, b] = this.find(p[1]); if (!o || o === ws) return this.sys(ws, "That player is not here."); this.tell(o, { t: "kick", m: "You were kicked by the owner." }); try { o.close(1000, "kick"); } catch (e) {} return this.sys(ws, b.n + " was kicked."); }
     if (c === "mode" || c === "time") {
       if (!need()) return; if (cfg.official) return this.sys(ws, "Not on public servers.");
       const v = (p[1] || "").toLowerCase(), nc = Object.assign({}, cfg); delete nc.owner; delete nc.id;
       if (c === "mode") { if (!["survival", "creative"].includes(v)) return this.sys(ws, "/mode survival or /mode creative"); nc.mode = v; } else { if (!["day", "night", "cycle"].includes(v)) return this.sys(ws, "/time day, night or cycle"); nc.time = v; }
-      try { const acc = this.env.ACC.get(this.env.ACC.idFromName("accounts")); await acc.smpSet(this.id, a.ln, nc); } catch (e) {}
+      try { await this.acc().smpSet(this.id, a.ln, nc); } catch (e) {}
       await this.getCfg(true); this.bcast({ t: "cfg", cfg: this.pubCfg(), time: this.timeNow() }); return this.sys(ws, "Done.");
     }
-    if (c === "reset") { if (!need()) return; if (p[1] !== "confirm") return this.sys(ws, "This makes a brand new world. Type /reset confirm"); const seed = Math.floor(Math.random() * 1e9); this.w = bbGen(seed, BB_W, BB_H); this.seed = seed; this.spawn = bbSpawn(this.w, BB_W, BB_H); await this.ctx.storage.put({ w: b64e(this.w), seed, spawn: this.spawn }); this.bcast({ t: "reset", tiles: b64e(this.w), spawn: this.spawn }); return; }
+    if (c === "reset") {
+      if (!need()) return; if (p[1] !== "confirm") return this.sys(ws, "This makes a brand new world. Type /reset confirm");
+      const S = this.ctx.storage; this.seed = Math.floor(Math.random() * 1e9); this.W = BB_NW; this.H = BB_NH; this.w = [bbGen(this.seed, this.W, this.H), null]; this.spawn = bbSpawn(this.w[0], this.W, this.H);
+      const L = await S.list({ prefix: "c:" }); for (const k of L.keys()) await S.delete(k); const NL = await S.list({ prefix: "n" }); for (const k of NL.keys()) await S.delete(k);
+      await S.put({ seed: this.seed, spawn: this.spawn, W: this.W, H: this.H }); await this.putArr(0);
+      for (const o of this.socks()) { const b = o.deserializeAttachment(); b.d = 0; o.serializeAttachment(b); }
+      this.bcast({ t: "reset", W: this.W, H: this.H, tiles: b64e(this.w[0]), spawn: this.spawn }); return;
+    }
     const cc = (cfg.cmds || []).find(x => x.n === c);
     if (!cc) return this.sys(ws, "Unknown command. Type /help");
     if (cc.own && !own) return this.sys(ws, "Only the owner can use /" + c + ".");
@@ -1176,7 +1260,7 @@ export class BBWorld extends DurableObject {
       else if (k === "broadcast") this.bcast({ t: "c", sys: 1, m: rest });
       else if (k === "money") { const n = Math.max(-1e6, Math.min(1e6, Math.floor(+q[1] || 0))); if (a.ln && n) this.tell(ws, { t: "bal", v: await this.bal(a.ln, n) }); }
       else if (k === "give" && BB_ITEMS.test(q[1] || "")) acts.push(["give", q[1], Math.max(1, Math.min(999, Math.floor(+q[2] || 1)))]);
-      else if (k === "tp") acts.push(q[1] === "spawn" ? ["tp", this.spawn.x, this.spawn.y] : ["tp", Math.max(1, Math.min(BB_W - 2, +q[1] || 0)), Math.max(1, Math.min(BB_H - 3, +q[2] || 0))]);
+      else if (k === "tp") acts.push(q[1] === "spawn" ? ["tp", this.spawn.x, this.spawn.y, 0] : ["tp", Math.max(1, Math.min(this.W - 2, +q[1] || 0)), Math.max(1, Math.min(this.H - 3, +q[2] || 0))]);
       else if (k === "heal") acts.push(["heal"]);
     }
     if (acts.length) this.tell(ws, { t: "do", a: acts });
@@ -1184,4 +1268,15 @@ export class BBWorld extends DurableObject {
   async webSocketClose(ws, code) { this.bye(ws); try { ws.close(code === 1005 ? 1000 : code, "bye"); } catch (e) {} }
   async webSocketError(ws) { this.bye(ws); }
   bye(ws) { const a = ws.deserializeAttachment() || {}; if (a.pid) { this.bcast({ t: "left", pid: a.pid }, ws); this.bcast({ t: "c", sys: 1, m: a.n + " left." }, ws); } this.ctx.waitUntil(this.report()); }
+}
+/* kept so old deployments with the BBW binding still work */
+export class BBWorld extends DurableObject {
+  constructor(ctx, env) { super(ctx, env); this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong")); this.e = new BBEngine(ctx, env); }
+  async fetch(req) { return this.e.fetch(req); }
+  async reload() { return this.e.reload(); }
+  async wipe() { return this.e.wipe(); }
+  async alarm() { return this.e.alarm(); }
+  async webSocketMessage(ws, raw) { return this.e.webSocketMessage(ws, raw); }
+  async webSocketClose(ws, code) { return this.e.webSocketClose(ws, code); }
+  async webSocketError(ws) { return this.e.webSocketError(ws); }
 }
