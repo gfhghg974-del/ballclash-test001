@@ -38,7 +38,7 @@ export default {
     const url = new URL(req.url), p = url.pathname;
     if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
     try {
-      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 12, web: 1, cf: 1, ann: 1, fr: 1, pk: 1, rn: 1, ac: 1, lb: 1, lbs: 1, acl: 1, sb: 1, br: 1, pku2: 1, bfw: 1, lobby: ok }); }
+      if (p === "/ping") { const ok = await stub(env.LOBBY, "lobby").ping(); return json({ ok: "ballclash", v: 12, web: 1, cf: 1, ann: 1, fr: 1, pk: 1, rn: 1, ac: 1, lb: 1, lbs: 1, acl: 1, sb: 1, br: 1, pku2: 1, bfw: 1, el: 1, lobby: ok }); }
       if (p === "/ws") {
         const r = url.searchParams.get("r") || "";
         if (!PEER_RE.test(r) || req.headers.get("Upgrade") !== "websocket") return new Response("Expected a WebSocket", { status: 426 });
@@ -231,6 +231,27 @@ export class Chat extends DurableObject {
 /* ---------------- optional accounts (same API as server.js) ---------------- */
 const enc = new TextEncoder();
 const hex = b => [...new Uint8Array(b)].map(x => x.toString(16).padStart(2, "0")).join("");
+/* ---------- Y28: custom elements ---------- */
+// keep only what the Ability maker can make (the game checks the numbers again with its own limits)
+function elDef(d) {
+  if (!d || typeof d !== "object" || d.pas || !Array.isArray(d.b)) return null;
+  const b = d.b.slice(0, 8).map(x => { if (!x || typeof x !== "object" || !/^[a-z]{2,12}$/i.test(x.t)) return null; const o = { t: x.t }; for (const k of Object.keys(x).slice(0, 20)) { if (k === "t" || !/^[a-z]{1,4}$/i.test(k)) continue; const v = +x[k]; if (isFinite(v)) o[k] = Math.max(-5000, Math.min(5000, v)); } return o; }).filter(Boolean);
+  if (!b.length) return null;
+  const o = { n: String(d.n || "").replace(/[<>&"'\\]/g, "").trim().slice(0, 20) || "Custom", col: /^#[0-9a-f]{6}$/i.test(d.col) ? d.col : "#ff7b3a", cd: Math.max(1, Math.min(20, +d.cd || 6)), b };
+  if (d.adv) o.adv = 1;
+  if (typeof d.ic === "string" && /^[a-z0-9]{2,20}$/.test(d.ic) && !/^cu/.test(d.ic)) o.ic = d.ic;
+  return o;
+}
+// two abilities are "too similar" when they do the same steps in the same order and the numbers are within about 15%
+function elSim(a, b) {
+  if (!a || !b || a.b.length !== b.b.length) return false;
+  for (let i = 0; i < a.b.length; i++) if (a.b[i].t !== b.b[i].t) return false;
+  let s = 0, n = 0;
+  for (let i = 0; i < a.b.length; i++) { const x = a.b[i], y = b.b[i], ks = new Set([...Object.keys(x), ...Object.keys(y)]); ks.delete("t"); for (const k of ks) { const u = +x[k] || 0, v = +y[k] || 0; s += Math.abs(u - v) / Math.max(Math.abs(u), Math.abs(v), 1); n++; } }
+  s += Math.abs(a.cd - b.cd) / Math.max(a.cd, b.cd, 1); n++;
+  return s / n < 0.15;
+}
+function badWord(s) { const t = String(s || "").toLowerCase().replace(/[^a-z]/g, ""); return /(fuck|shit|bitch|cunt|nigg|fag|rape|porn|sex|dick|pussy|whore|slut|nazi|hitler|kys)/.test(t); }
 async function hashPw(pw, salt) {
   const k = await crypto.subtle.importKey("raw", enc.encode(pw), "PBKDF2", false, ["deriveBits"]);
   return hex(await crypto.subtle.deriveBits({ name: "PBKDF2", salt: enc.encode(salt), iterations: 20000, hash: "SHA-256" }, k, 256));
@@ -798,11 +819,166 @@ export class Accounts extends DurableObject {
     }
     return R(404, { error: "Not found" });
   }
+  /* ---------- Y28: Elemental Merge custom elements, merges and the online element shop ---------- */
+  async elIdx() { const S = this.ctx.storage, n = (await S.get("elpn")) || 0, out = []; for (let i = 0; i < n; i++) { const pg = await S.get("elp:" + i); if (pg) out.push(...pg); } return out; }
+  async elIdxSave(L) { const S = this.ctx.storage, old = (await S.get("elpn")) || 0, puts = {}, n = Math.ceil(L.length / 150); for (let i = 0; i < n; i++) puts["elp:" + i] = L.slice(i * 150, i * 150 + 150); puts.elpn = n; await S.put(puts); for (let i = n; i < old; i++) await S.delete("elp:" + i); }
+  async elem(p, b, auth, ip) {
+    const S = this.ctx.storage, R = (status, body) => ({ status, body }), now = Date.now(), day = Math.floor(now / 864e5);
+    const BUILT = ["fire", "water", "ice", "wind", "earth", "lightning", "light", "dark"];
+    const norm = s => String(s || "").toLowerCase().replace(/[^a-z0-9]/g, "");
+    const entry = r => ({ id: r.id, k: r.k, n: r.n, e: r.e, col: r.col, by: r.by, bn: r.bn, p: r.p, s: r.s || 0, t: r.t, a: r.a || "", b: r.b || "", ok: r.ok ? 1 : 0 });
+    const full = r => Object.assign(entry(r), { def: r.def, need: r.need || [], yes: r.yes || [], no: r.no || [] });
+    const sigKey = d => "els:" + d.b.map(x => x.t).join(",").slice(0, 300);
+    if (p === "/api/el/list") {
+      if (this.limited("el" + ip, 60)) return R(429, { error: "Slow down a little." });
+      const q = norm(b.q).slice(0, 30), k = b.k === "m" || b.k === "e" ? b.k : "";
+      let L = (await this.elIdx()).filter(x => x.ok && (!k || x.k === k) && (!q || norm(x.n).includes(q) || norm(x.bn).includes(q) || x.by.includes(q)));
+      if (b.sort === "top") L.sort((x, y) => y.s - x.s || y.t - x.t); else L.sort((x, y) => y.t - x.t);
+      const pg = Math.max(0, b.pg | 0), page = L.slice(pg * 24, pg * 24 + 24);
+      const m = page.length ? await S.get(page.map(x => "el:" + x.id)) : new Map();
+      return R(200, { total: L.length, pg, list: page.map(x => { const r = m.get("el:" + x.id); return r ? full(r) : null; }).filter(Boolean) });
+    }
+    if (p === "/api/el/get") {
+      const ids = [...new Set((Array.isArray(b.ids) ? b.ids : []).map(String).filter(x => /^e[a-z0-9]{9}$/.test(x)))].slice(0, 120);
+      const m = ids.length ? await S.get(ids.map(x => "el:" + x)) : new Map(), out = [], gone = [];
+      for (const id of ids) { const r = m.get("el:" + id); if (r) out.push(full(r)); else gone.push(id); }
+      return R(200, { list: out, gone });
+    }
+    const me = await this.me(b, auth);
+    if (!me) return R(401, { error: "Sign in to use the element shop." });
+    const adm = typeof b.ap === "string" && b.ap.length > 0 && b.ap.length < 200 && hex(await crypto.subtle.digest("SHA-256", enc.encode("ballclash|" + b.ap))) === ADMIN_HASH;
+    if (!adm && await this.banOf(me)) return R(403, { error: "You are banned." });
+    const ownK = "elo:" + me, own = (await S.get(ownK)) || [];
+    if (p === "/api/el/mine") {
+      const L = (await this.elIdx()).filter(x => x.by === me), m = L.length ? await S.get(L.map(x => "el:" + x.id)) : new Map();
+      return R(200, { pub: L.map(x => m.get("el:" + x.id)).filter(Boolean).map(full), own, earn: (await S.get("ele:" + me)) || 0 });
+    }
+    if (p === "/api/el/claim") {
+      const e = Math.max(0, +(await S.get("ele:" + me)) || 0); if (!e) return R(200, { coins: 0 });
+      const inv = await S.get("inv:" + me); if (inv) { inv.cr = Math.max(0, +inv.cr || 0) + e; await S.put("inv:" + me, inv); }
+      await S.put("ele:" + me, 0);
+      return R(200, { coins: e });
+    }
+    if (p === "/api/el/pub") {
+      if (this.limited("ep" + ip, 10)) return R(429, { error: "Slow down a little." });
+      const dk = "eld:" + me + ":" + day, done = (await S.get(dk)) || 0;
+      if (done >= 20) return R(400, { error: "You can make up to 20 elements and merges a day." });
+      const L = await this.elIdx();
+      if (L.filter(x => x.by === me).length >= 60) return R(400, { error: "You have 60 elements and merges already. Delete one first." });
+      if (L.length >= 6000) return R(400, { error: "The element shop is full right now." });
+      const k = b.k === "m" ? "m" : "e", def = elDef(b.def);
+      if (!def) return R(400, { error: "That ability can't be used. Make an active (not passive) ability in the Ability maker." });
+      const n = String(b.n || def.n || "").replace(/[<>&"'\\\u0000-\u001f]/g, "").trim().slice(0, 20);
+      if (n.length < 2) return R(400, { error: "Give it a name (2 to 20 letters)." });
+      if (badWord(n)) return R(400, { error: "Pick a different name." });
+      if (BUILT.includes(norm(n)) || L.some(x => norm(x.n) === norm(n))) return R(400, { error: "That name is already used. Pick another one." });
+      const bucket = (await S.get(sigKey(def))) || [];
+      for (const o of bucket) if (elSim(def, o.d)) { const x = L.find(y => y.id === o.id); return R(400, { error: "Too similar to \"" + (x ? x.n : "another element") + "\"" + (x ? " by " + x.bn : "") + ". Change what it does a bit more." }); }
+      const rec = { k, n, e: String(b.e || "").replace(/[<>&"'\\]/g, "").slice(0, 8) || (k === "m" ? "⚗" : "✦"), col: /^#[0-9a-f]{6}$/i.test(b.col) ? b.col : def.col, p: Math.max(0, Math.min(100000, Math.floor(+b.p || 0))), by: me, t: now, s: 0, ok: 1 };
+      const u = await S.get("u:" + me), pp = await S.get("p:" + me); rec.bn = (u && u.name) || (pp && pp.name) || me;
+      if (k === "m") {
+        const par = [String(b.a || ""), String(b.b || "")], recs = {};
+        for (const x of par) {
+          if (/^b:[a-z]+$/.test(x) && BUILT.includes(x.slice(2))) continue;
+          if (!/^e[a-z0-9]{9}$/.test(x)) return R(400, { error: "Pick two elements." });
+          const r = await S.get("el:" + x); if (!r || r.k !== "e") return R(400, { error: "One of those elements is gone." });
+          if (r.by !== me && !own.includes(x)) return R(400, { error: "You need to own both elements." });
+          recs[x] = r;
+        }
+        if (!Object.keys(recs).length) return R(400, { error: "At least one of the two elements must be a custom element." });
+        const [a, c] = par.slice().sort();
+        if (L.some(x => x.k === "m" && x.a === a && x.b === c && x.by === me)) return R(400, { error: "You already made a merge of those two." });
+        const need = [...new Set(Object.values(recs).map(r => r.by).filter(x => x !== me))];
+        const F = await this.fget(me);
+        for (const c2 of need) if (!F.fr.includes(c2)) return R(403, { error: "You must be friends with " + c2 + " (who made that element) to merge with it." });
+        Object.assign(rec, { a, b: c, need, yes: [], no: [], ok: need.length ? 0 : 1 });
+      }
+      let id = ""; for (let i = 0; i < 20 && !id; i++) { const t = "e" + Array.from({ length: 9 }, () => "abcdefghijkmnpqrstuvwxyz23456789"[Math.floor(Math.random() * 32)]).join(""); if (!(await S.get("el:" + t))) id = t; }
+      if (!id) return R(500, { error: "Try again." });
+      rec.id = id; def.id = "cu" + id.slice(1); def.n = n; def.col = rec.col; rec.def = def;
+      L.unshift(entry(rec)); bucket.push({ id, d: { cd: def.cd, b: def.b } });
+      own.push(id);
+      await S.put({ ["el:" + id]: rec, [sigKey(def)]: bucket.slice(-400), [ownK]: own.slice(-200), [dk]: done + 1 });
+      await this.elIdxSave(L);
+      return R(200, { el: full(rec) });
+    }
+    const id = String(b.id || ""), rec = /^e[a-z0-9]{9}$/.test(id) && await S.get("el:" + id);
+    if (!rec) return R(404, { error: "That element is gone." });
+    if (p === "/api/el/req") {
+      if (rec.by !== me) return R(403, { error: "Only the maker can ask." });
+      if (rec.ok) return R(200, { ok: 1, msg: "This merge already works." });
+      const dk = "elq:" + me + ":" + day, done = (await S.get(dk)) || 0;
+      if (done >= 5) return R(400, { error: "You can send up to 5 merge requests a day." });
+      const F = await this.fget(me), push = [], puts = {}, pp = await S.get("p:" + me);
+      const parName = async x => x.startsWith("b:") ? x.slice(2).replace(/^./, c => c.toUpperCase()) : ((await S.get("el:" + x)) || { n: "?" }).n;
+      const an = await parName(rec.a), bn = await parName(rec.b);
+      let sent = 0;
+      for (const c of rec.need) {
+        if ((rec.yes || []).includes(c)) continue;
+        if (!F.fr.includes(c)) continue;
+        const key = "dm:" + [me, c].sort().join(":"), G = await this.fget(c);
+        const msg = { id: newId(), f: me, fu: pp ? pp.name : me, fi: pp ? pp.ig : "", to: c, m: "⚗ Merge request: " + rec.n + " (" + an + " + " + bn + ")", emq: { id: rec.id, n: rec.n, an, bn }, ts: now };
+        const list = ((await S.get(key)) || []).concat(msg).slice(-CHAT_KEEP);
+        G.un[me] = Math.min(99, (G.un[me] || 0) + 1);
+        puts[key] = list; puts["f:" + c] = G; push.push([c, Object.assign({ t: "dm" }, msg)]); sent++;
+      }
+      if (!sent) return R(400, { error: "There is nobody to ask (you must still be friends with the element's maker)." });
+      rec.no = []; rec.reqT = now; puts["el:" + id] = rec; puts[dk] = done + 1;
+      await S.put(puts);
+      return R(200, { ok: 1, sent, push });
+    }
+    if (p === "/api/el/ans") {
+      if (!(rec.need || []).includes(me)) return R(403, { error: "This request is not for you." });
+      if (rec.ok) return R(200, { ok: 1, msg: "This merge already works." });
+      rec.yes = (rec.yes || []).filter(x => x !== me); rec.no = (rec.no || []).filter(x => x !== me);
+      (b.yes ? rec.yes : rec.no).push(me);
+      rec.ok = rec.need.every(x => rec.yes.includes(x)) ? 1 : 0;
+      const puts = { ["el:" + id]: rec }, push = [];
+      if (rec.ok) { const L = await this.elIdx(), e = L.find(x => x.id === id); if (e) e.ok = 1; await this.elIdxSave(L); }
+      const key = "dm:" + [me, rec.by].sort().join(":"), G = await this.fget(rec.by), pp = await S.get("p:" + me);
+      const msg = { id: newId(), f: me, fu: pp ? pp.name : me, fi: pp ? pp.ig : "", to: rec.by, m: b.yes ? "✅ I said yes to your merge " + rec.n + (rec.ok ? ". It works now!" : ".") : "❌ I said no to your merge " + rec.n + ".", ts: now };
+      puts[key] = ((await S.get(key)) || []).concat(msg).slice(-CHAT_KEEP); G.un[me] = Math.min(99, (G.un[me] || 0) + 1); puts["f:" + rec.by] = G;
+      push.push([rec.by, Object.assign({ t: "dm" }, msg)]);
+      await S.put(puts);
+      return R(200, { ok: rec.ok, push });
+    }
+    if (p === "/api/el/buy") {
+      if (this.limited("eb" + ip, 30)) return R(429, { error: "Slow down a little." });
+      if (!rec.ok) return R(400, { error: "That merge is not working yet." });
+      if (rec.by === me || own.includes(id)) return R(200, { ok: 1, free: 1, el: full(rec) });
+      if (rec.k === "m") for (const x of [rec.a, rec.b]) if (!x.startsWith("b:") && !own.includes(x)) { const r = await S.get("el:" + x); if (!r || r.by !== me) return R(400, { error: "Get both of its elements first." }); }
+      if (own.length >= 200) return R(400, { error: "You own 200 shop elements already." });
+      const puts = {};
+      if (rec.p > 0) {
+        const inv = await S.get("inv:" + me);
+        if (!inv || now - inv.t > 2 * 36e5) return R(400, { error: "Play the main game for a moment first (your coins have not been checked yet)." });
+        if (inv.c < rec.p) return R(400, { error: "You do not have enough Ball Clash coins." });
+        const bk = "elb:" + me + ":" + day, spent = (await S.get(bk)) || 0;
+        if (spent + rec.p > 1000000) return R(400, { error: "You can spend up to 1,000,000 coins a day in the element shop." });
+        inv.c -= rec.p; const ek = "ele:" + rec.by, e = Math.max(0, +(await S.get(ek)) || 0);
+        Object.assign(puts, { ["inv:" + me]: inv, [bk]: spent + rec.p, [ek]: Math.min(1e10, e + rec.p) });
+      }
+      own.push(id); rec.s = (rec.s || 0) + 1; puts[ownK] = own; puts["el:" + id] = rec;
+      await S.put(puts);
+      const L = await this.elIdx(), e = L.find(x => x.id === id); if (e) { e.s = rec.s; await this.elIdxSave(L); }
+      return R(200, { ok: 1, el: full(rec) });
+    }
+    if (p === "/api/el/del") {
+      if (rec.by !== me && !adm) return R(403, { error: "Only the maker (or an admin) can delete this." });
+      let L = await this.elIdx(); const gone = [id];
+      if (rec.k === "e") for (const x of L) if (x.k === "m" && (x.a === id || x.b === id)) gone.push(x.id);
+      for (const g of gone) { const r = g === id ? rec : await S.get("el:" + g); if (r && r.def) { const sk = sigKey(r.def), bk = ((await S.get(sk)) || []).filter(o => o.id !== g); if (bk.length) await S.put(sk, bk); else await S.delete(sk); } await S.delete("el:" + g); }
+      L = L.filter(x => !gone.includes(x.id)); await this.elIdxSave(L);
+      return R(200, { ok: 1, gone });
+    }
+    return R(404, { error: "Not found" });
+  }
   async api(p, b, auth, ip) {
     const S = this.ctx.storage, R = (status, body) => ({ status, body });
     if (p.startsWith("/api/fr/") || p.startsWith("/api/dm/") || p.startsWith("/api/gc/") || p.startsWith("/api/cp/") || p === "/api/emo/set" || p === "/api/img/get") { if (!/\/(get|list)$/.test(p) && await this.banOf(await this.me(b, auth))) return R(403, { error: "You are banned." }); return this.friends(p, b, auth, ip); }
     if (p.startsWith("/api/ac/")) return this.anticheat(p, b, auth, ip);
     if (p.startsWith("/api/smp/")) return this.smp(p, b, auth, ip);
+    if (p.startsWith("/api/el/")) return this.elem(p, b, auth, ip);
     if (p.startsWith("/api/pk/")) { if (p === "/api/pk/pub" && await this.banOf(await this.me(b, auth))) return R(403, { error: "You are banned." }); return this.parkour(p, b, auth, ip); }
     if (p === "/api/rename") {
       // change an account name (online accounts and device accounts). Friends, chats and levels move with it.
